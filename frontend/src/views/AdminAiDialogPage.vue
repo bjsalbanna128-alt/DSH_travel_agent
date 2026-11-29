@@ -3,16 +3,13 @@ import { computed, onMounted, ref } from 'vue'
 import { aiOperation } from '../api/aiOperations'
 import { adminError } from '../api/adminResources'
 import type { ClarifyResponse } from '../api/travel'
+import { dialogFieldLabels } from '../api/travel'
 
-type Field = 'destination' | 'days' | 'travel_time' | 'budget_total' | 'pace'
-type Pace = 'relaxed' | 'moderate' | 'intensive'
 interface Config {
-  introduction: string
-  order: Field[]
-  required: Field[]
-  questions: Record<Field, string>
-  default_budget: number | null
-  default_pace: Pace | null
+  schema_version: 2
+  tone: string
+  service_style: string
+  optional_topics: string[]
 }
 interface Snapshot {
   config: Config
@@ -24,8 +21,10 @@ interface Trial extends ClarifyResponse {
   collected: Record<string, unknown>
   continuation: string
 }
-const names: Record<Field, string> = { destination: '目的地', days: '天数', travel_time: '出发日期', budget_total: '预算', pace: '节奏' }
-const paces = { relaxed: '轻松', moderate: '适中', intensive: '紧凑' }
+const coreRules = Object.entries(dialogFieldLabels).filter(([key]) => key !== 'intent')
+const fieldLabel = (field: string) => dialogFieldLabels[field] ?? field
+const displayFact = (field: string, value: unknown) => field === 'budget_kind' ? (value === 'unlimited' ? '不限' : '已报价')
+  : Array.isArray(value) ? value.join('、') : typeof value === 'object' ? JSON.stringify(value) : String(value)
 const snapshot = ref<Snapshot>()
 const config = ref<Config>()
 const busy = ref(false)
@@ -58,21 +57,6 @@ function load() {
     assign(await aiOperation<Snapshot>('/dialog-config'))
     clearTrial()
   })
-}
-function move(index: number, direction: number) {
-  const order = config.value!.order
-  const field = order[index]
-  const other = order[index + direction]
-  if (!field || !other) return
-  order[index] = other
-  order[index + direction] = field
-}
-function requireField(field: 'budget_total' | 'pace', enabled: boolean) {
-  if (!config.value) return
-  config.value.required = config.value.required.filter(entry => entry !== field)
-  if (enabled) config.value.required.push(field)
-  if (field === 'budget_total') config.value.default_budget = enabled ? null : 0
-  else config.value.default_pace = enabled ? null : 'moderate'
 }
 function save() {
   return run(async () => {
@@ -112,29 +96,23 @@ onMounted(load)
     <template v-if="config && snapshot">
       <p>当前发布 v{{ snapshot.published_version }} · 草稿修订 {{ snapshot.revision }}</p>
       <el-form label-position="top">
-        <el-form-item label="首轮引导语">
-          <el-input v-model="config.introduction" type="textarea" maxlength="500" />
+        <el-form-item label="语气">
+          <el-input v-model.trim="config.tone" maxlength="160" />
         </el-form-item>
-        <el-form-item v-for="(field, index) in config.order" :key="field" :label="names[field]">
-          <div class="dialog-question">
-            <el-input v-model="config.questions[field]" :aria-label="`${names[field]}追问文案`" maxlength="300" />
-            <el-button :disabled="index === 0" @click="move(index, -1)">上移</el-button>
-            <el-button :disabled="index === config.order.length - 1" @click="move(index, 1)">下移</el-button>
+        <el-form-item label="服务风格">
+          <el-input v-model.trim="config.service_style" type="textarea" maxlength="160" />
+        </el-form-item>
+        <el-form-item label="可选追问主题">
+          <div class="dialog-topics">
+            <div v-for="(_, index) in config.optional_topics" :key="index" class="dialog-question">
+              <el-input v-model.trim="config.optional_topics[index]" :aria-label="`主题 ${index + 1}`" maxlength="160" />
+              <el-button @click="config.optional_topics.splice(index, 1)">移除</el-button>
+            </div>
+            <el-button :disabled="config.optional_topics.length >= 10" @click="config.optional_topics.push('')">添加主题</el-button>
           </div>
         </el-form-item>
-        <el-form-item label="选填与默认值">
-          <div class="dialog-options">
-            <el-checkbox :model-value="config.required.includes('budget_total')" @change="(value: unknown) => requireField('budget_total', Boolean(value))">预算必问</el-checkbox>
-            <el-input-number v-if="!config.required.includes('budget_total')" v-model="config.default_budget" :min="0" :precision="2" aria-label="默认预算，0 表示不限" />
-            <span v-if="!config.required.includes('budget_total')">元（0 表示不限）</span>
-          </div>
-          <div class="dialog-options">
-            <el-checkbox :model-value="config.required.includes('pace')" @change="(value: unknown) => requireField('pace', Boolean(value))">节奏必问</el-checkbox>
-            <el-select v-if="!config.required.includes('pace')" v-model="config.default_pace" aria-label="默认节奏" style="width: 135px">
-              <el-option v-for="(label, pace) in paces" :key="pace" :label="label" :value="pace" />
-            </el-select>
-          </div>
-        </el-form-item>
+        <h2>开始规划所需信息</h2>
+        <p>{{ coreRules.map(([, label]) => label).join('、') }}。游客确认这些信息后可主动开始规划。</p>
         <el-button @click="load">重新加载</el-button>
         <el-button :disabled="!dirty" @click="save">保存草稿</el-button>
         <el-button type="primary" :disabled="dirty || snapshot.revision === snapshot.published_revision" @click="publish">发布</el-button>
@@ -146,11 +124,13 @@ onMounted(load)
         <p><strong>回复</strong> {{ exchange.message }}</p>
       </div>
       <div v-if="trial">
-        <p>下一个缺项 · {{ names[trial.missing_fields[0] as Field] ?? '无' }}</p>
+        <p>缺少信息 · {{ trial.missing_fields.map(fieldLabel).join('、') || '无' }}</p>
+        <p v-if="trial.pending.length">待确认 · {{ trial.pending.map(item => fieldLabel(item.field)).join('、') }}</p>
         <p>规划状态 · {{ trial.action === 'ready' ? '已就绪' : '待补充' }}</p>
+        <p v-if="trial.planning_summary">{{ trial.planning_summary }}</p>
         <p>已收集字段</p>
         <ul>
-          <li v-for="(value, field) in trial.collected" :key="field">{{ names[field as Field] ?? field }} · {{ field === 'budget_total' && value === 0 ? '不限' : paces[value as Pace] ?? value }}</li>
+          <li v-for="(value, field) in trial.collected" :key="field">{{ fieldLabel(field) }} · {{ displayFact(field, value) }}</li>
         </ul>
       </div>
       <el-form class="dialog-question" @submit.prevent="simulate">
@@ -164,7 +144,8 @@ onMounted(load)
 
 <style scoped>
 .dialog-page { max-width: 860px; }
-.dialog-question, .dialog-options { display: flex; align-items: center; gap: 8px; width: 100%; }
+.dialog-question { display: flex; align-items: center; gap: 8px; width: 100%; }
+.dialog-topics { display: grid; gap: 8px; width: 100%; }
 .trial-exchange { padding: 4px 12px; margin-bottom: 12px; background: #f3f6fb; white-space: pre-wrap; overflow-wrap: anywhere; }
 .el-alert { margin-bottom: 12px; }
 </style>

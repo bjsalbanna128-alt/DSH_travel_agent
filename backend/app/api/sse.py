@@ -10,9 +10,11 @@ from fastapi.responses import StreamingResponse
 from langchain_core.messages import HumanMessage
 from app.api.deps import CurrentUserId
 from app.db.database import async_session
+from app.services.ai_dialog import DialogError, claim_planning
 from app.services.planning_review import (
     DraftDecision, ReviewError, persist_draft, remember_confirmed_trip, review_draft,
 )
+from app.services import trip_store
 from pydantic import BaseModel, Field
 
 from app.graph.travel_graph import AGENT_DISPLAY_NAMES, planning_config, travel_graph
@@ -41,12 +43,30 @@ def _sse(event: str, data: dict) -> str:
 async def stream_travel_planning(request: Request, user_id: CurrentUserId):
     """Submit a travel query and stream agent progress via SSE."""
     body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(422, "规划请求格式无效")
     query = body.get("query", "")
     thread_id = body.get("thread_id", str(uuid.uuid4()))
     prefill_travel_request = body.get("travel_request", None)
 
     if not isinstance(thread_id, str) or not 1 <= len(thread_id) <= 100:
         raise HTTPException(status_code=422, detail="无效的规划会话标识")
+
+    # 已有待确认草稿时必须显式同意替换：在发起模型调用前就拒绝，避免白跑一次规划。
+    replace_draft_id = body.get("replace_draft_id")
+    replace_draft_version = body.get("replace_draft_version")
+    async with async_session() as db:
+        conflict = await trip_store.draft_precondition(
+            db, user_id, replace_draft_id, replace_draft_version,
+        )
+    if conflict is not None:
+        raise HTTPException(status_code=409, detail=conflict)
+
+    if "dialog_ref" in body:
+        try:
+            query, prefill_travel_request = await claim_planning(async_session, user_id, thread_id, body["dialog_ref"])
+        except DialogError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
 
     if not query:
         return StreamingResponse(
@@ -128,7 +148,9 @@ async def stream_travel_planning(request: Request, user_id: CurrentUserId):
                     if node_name == "__interrupt__":
                         snapshot = await travel_graph.aget_state(config)
                         draft = await persist_draft(
-                            async_session, user_id, thread_id, snapshot.values, node_output
+                            async_session, user_id, thread_id, snapshot.values, node_output,
+                            replace_draft_id=replace_draft_id,
+                            replace_draft_version=replace_draft_version,
                         )
                         yield _sse("approval_required", draft)
                         return

@@ -23,7 +23,7 @@ const exampleQueries = [
 
 async function sendMessage() {
   const text = inputText.value.trim()
-  if (!text || sending.value) return
+  if (!text || sending.value || store.isClarifying) return
   inputText.value = ''
   sending.value = true
 
@@ -35,8 +35,7 @@ async function sendMessage() {
 }
 
 function confirmAndStart() {
-  store.startPlanningWithClarifiedRequest()
-  router.push('/plan')
+  if (!sending.value && store.startPlanningWithClarifiedRequest()) void router.push('/plan')
 }
 
 function useExample(query: string) {
@@ -61,8 +60,6 @@ watch(() => store.clarifyMessages.length, () => {
   nextTick(() => scrollToBottom())
 })
 
-// Reset clarify state when entering this page
-store.resetClarify()
 </script>
 
 <template>
@@ -70,7 +67,7 @@ store.resetClarify()
     <HomeRecommendations :input-started="inputStarted" @closed="travelInput?.focus()" />
     <!-- Header -->
     <div class="home-header">
-      <h1>AI 旅行规划师</h1>
+      <h1>小游旅行助手</h1>
       <p>告诉我你想去哪，剩下的交给我</p>
       <div class="header-links">
         <el-button text @click="router.push('/history')">历史行程</el-button>
@@ -102,6 +99,7 @@ store.resetClarify()
           :key="i"
           :class="['chat-bubble', msg.role === 'user' ? 'bubble-user' : 'bubble-agent']"
         >
+          <div v-if="msg.newTrip" class="new-trip">新一趟旅行</div>
           <div class="bubble-avatar">
             {{ msg.role === 'user' ? '👤' : '🤖' }}
           </div>
@@ -137,12 +135,13 @@ store.resetClarify()
           type="textarea"
           :rows="1"
           placeholder="说说你的旅行计划..."
-          :disabled="sending || store.isReady"
+          :disabled="store.isClarifying"
+          maxlength="4000"
           @keydown="handleKeydown"
         />
         <el-button
           type="primary"
-          :disabled="!inputText.trim() || sending"
+          :disabled="!inputText.trim() || store.isClarifying"
           :loading="sending"
           @click="sendMessage"
         >
@@ -150,39 +149,17 @@ store.resetClarify()
         </el-button>
       </div>
 
-      <!-- Ready confirmation card -->
+      <div v-if="store.clarifyError" role="status" class="chat-error">
+        {{ store.clarifyError }}
+        <el-button v-if="store.failedQuery" text :disabled="store.isClarifying"
+          @click="store.sendClarifyMessage(store.failedQuery)">重试</el-button>
+      </div>
       <div v-if="store.isReady" class="confirm-card">
-        <div class="confirm-check">✓ 信息已就绪</div>
-        <div class="confirm-detail">
-          <div class="confirm-row">
-            <span class="confirm-label">目的地</span>
-            <span class="confirm-value">{{ store.clarifyTravelRequest?.destination || '—' }}</span>
-          </div>
-          <div class="confirm-row">
-            <span class="confirm-label">天数</span>
-            <span class="confirm-value">{{ store.clarifyTravelRequest?.days || '—' }} 天</span>
-          </div>
-          <div class="confirm-row">
-            <span class="confirm-label">人数</span>
-            <span class="confirm-value">
-              {{ (store.clarifyTravelRequest?.adults || 0) + (store.clarifyTravelRequest?.children || 0) + (store.clarifyTravelRequest?.elderly || 0) || '—' }} 人
-            </span>
-          </div>
-          <div class="confirm-row">
-            <span class="confirm-label">预算</span>
-            <span class="confirm-value">{{ store.clarifyTravelRequest?.budget_total ? '¥' + store.clarifyTravelRequest.budget_total.toLocaleString() : '不限' }}</span>
-          </div>
-          <div class="confirm-row">
-            <span class="confirm-label">偏好</span>
-            <span class="confirm-value">{{ (store.clarifyTravelRequest?.preferences || []).join('、') || '综合体验' }}</span>
-          </div>
-        </div>
+        <div class="confirm-check">信息已就绪</div>
+        <p class="confirm-summary">{{ store.dialog?.planning_summary }}</p>
         <div class="confirm-actions">
-          <el-button type="primary" size="large" @click="confirmAndStart">
+          <el-button type="primary" size="large" :disabled="store.isClarifying || store.isStreaming" @click="confirmAndStart">
             开始规划行程
-          </el-button>
-          <el-button text @click="store.continueClarify()">
-            补充信息
           </el-button>
         </div>
       </div>
@@ -191,6 +168,9 @@ store.resetClarify()
 </template>
 
 <style scoped>
+.confirm-summary { margin: 8px 0 16px; }
+.chat-error { color: #854d0e; padding: 8px 16px; }
+.new-trip { font-size: 12px; color: #64748b; align-self: center; }
 .home-page {
   max-width: 680px;
   margin: 0 auto;

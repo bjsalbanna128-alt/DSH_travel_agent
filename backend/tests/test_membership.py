@@ -3,7 +3,8 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from secrets import token_bytes, token_hex
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from cryptography.exceptions import InvalidTag
@@ -17,7 +18,7 @@ from app.api import deps, routes
 from app.config import settings
 from app.db import database
 from app.db.membership_models import MemberProfile, PointAccount, PointLot, PointTransaction, Traveler
-from app.db.models import User, UserProfile
+from app.db.models import Trip, User, UserProfile
 from app.main import app
 from app.services.auth_service import create_access_token
 from app.services.member_points import (
@@ -89,6 +90,67 @@ def add_traveler(api, name, account=GUEST, **values):
 
 def recent(api, **params):
     return checked(api.get(f"{MEMBERS}/point-transactions", params=params, headers=auth()))
+
+
+def test_profile_center_lists_and_writes_stay_with_the_signed_in_tourist(api, sessions):
+    now = utc_now()
+
+    async def seed():
+        async with sessions.begin() as db:
+            for index, status in enumerate(("draft", "completed", "completed", "completed", "archived")):
+                db.add(Trip(
+                    id=f"guest-trip-{index}", thread_id=f"guest-thread-{index}", user_id=GUEST, status=status,
+                    travel_request={"travelers": {"adults": 2, "children": 1}, "travel_time": "2026-12-05"},
+                    updated_at=(now - timedelta(days=index)).replace(tzinfo=None),
+                ))
+            db.add(Trip(id="other-trip", thread_id="other-thread", user_id=OTHER, status="completed"))
+        for user, amount, how_many in ((GUEST, 2_000, 7), (OTHER, 4_000, 1)):
+            for index in range(how_many):
+                order_id = f"{user}-{index}"
+                await record_payment(
+                    sessions, order_id=order_id, member_id=user, amount_fen=amount,
+                    paid_at=now - timedelta(minutes=index), event_id=order_id,
+                )
+
+    asyncio.run(seed())
+    checked(patch_profile(api, {"nickname": "甲存档"}))
+    checked(patch_profile(api, {"nickname": "乙存档"}, OTHER))
+    checked(patch_profile(api, {"birthday": "2000-01-02"}, OTHER))
+    assert checked(api.get(f"{MEMBERS}/profile", headers=auth()))["nickname"] == "甲存档"
+    other = checked(api.get(f"{MEMBERS}/profile", headers=auth(OTHER)))
+    assert (other["nickname"], other["birthday"]) == ("乙存档", "2000-01-02")
+
+    first = checked(api.get("/api/v1/trips?limit=3", headers=auth()))
+    last = checked(api.get("/api/v1/trips?limit=3&offset=3", headers=auth()))
+    assert first["total"] == last["total"] == 4
+    assert [item["id"] for item in first["trips"]] == ["guest-trip-0", "guest-trip-1", "guest-trip-2"]
+    assert first["trips"][0]["travel_request"]["travelers"] == {"adults": 2, "children": 1}
+    assert [item["id"] for item in last["trips"]] == ["guest-trip-3"]
+    assert checked(api.get("/api/v1/trips/guest-trip-4", headers=auth()))["status"] == "archived"
+    assert api.get("/api/v1/trips/guest-trip-4", headers=auth(OTHER)).status_code == 404
+    assert checked(api.get("/api/v1/trips", headers=auth(OTHER)))["total"] == 1
+
+    first = recent(api, page=1, page_size=6)
+    last = recent(api, page=2, page_size=6)
+    assert first["total"] == last["total"] == 7
+    assert len(first["items"]) == 6 and len(last["items"]) == 1
+    assert {item["id"] for item in first["items"]}.isdisjoint(item["id"] for item in last["items"])
+    other_ledger = checked(api.get(f"{MEMBERS}/point-transactions", headers=auth(OTHER)))
+    assert other_ledger["total"] == 1 and other_ledger["items"][0]["order_id"] == f"{OTHER}-0"
+
+
+def test_private_trip_memory_requires_and_filters_by_tourist():
+    from app.services.chroma_store import ChromaStore
+
+    store = SimpleNamespace(_embed=Mock(), _episodes=Mock())
+    store._episodes.query.return_value = {"ids": [[]]}
+
+    assert ChromaStore.search_similar_trips(store, "测试行程", user_id="") == []
+    store._embed.embed_query.assert_not_called()
+    store._episodes.query.assert_not_called()
+    for user in (GUEST, OTHER):
+        assert ChromaStore.search_similar_trips(store, "测试行程", user_id=user) == []
+        assert store._episodes.query.call_args.kwargs["where"] == {"user_id": user}
 
 
 def test_roster_includes_existing_and_new_unprofiled_tourists_without_points(api, sessions):

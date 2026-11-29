@@ -12,6 +12,7 @@ from app.db.models import Trip, TripVersion
 from app.db.trip_version_migration import ensure_trip_version_index
 from app.graph.nodes import clarify, compiler
 from app.graph.nodes.agents import _estimate_travel
+from app.services import ai_dialog
 from app.services.chroma_store import ChromaStore
 from app.services.trip_store import (
     TripRevisionConflict, get_trip, get_trip_versions, rollback_trip, save_trip, update_trip,
@@ -103,29 +104,26 @@ async def test_transport_day_mapping_budget_and_first_version(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_clarification_keeps_partial_destination_until_days_are_known(monkeypatch):
-    responses = iter([
-        {"changes": {"destination": "成都"}},
-        {"changes": {"budget_total": 9999, "pace": "intensive"}},
-        {"changes": {"days": "3"}},
-    ])
+    async def reply(self, *, system_prompt, user_prompt, **kwargs):
+        context = json.loads(user_prompt)
+        if system_prompt == ai_dialog.EXTRACT:
+            changes = {"destination": "成都"} if context["latest"] == "去成都" else {}
+            if context["latest"] == "3天":
+                assert context["confirmed"] == {"destination": "成都"}
+            return json.dumps({"intent": "update", "changes": changes})
+        focus = "days" if "days" in context["missing"] else "departure_city"
+        message = "还想玩几天？" if focus == "days" else "打算从哪里出发？"
+        return json.dumps({"message": message, "focus": focus})
 
-    async def reply(self, **kwargs):
-        if "3天" in kwargs["user_prompt"]:
-            context = json.loads(kwargs["user_prompt"])
-            assert context["answered"] == {"destination": "成都"}
-            assert context["previous_question_field"] == "days"
-            assert "你计划玩几天？" not in kwargs["system_prompt"]
-        return json.dumps(next(responses))
-
-    monkeypatch.setattr(clarify.DeepSeekProvider, "chat", reply)
+    monkeypatch.setattr(ai_dialog.DeepSeekProvider, "chat", reply)
     first = await clarify.clarify_node("去成都")
     history = [{"role": "user", "content": "去成都"}, {"role": "assistant", "content": first["message"]}]
     incomplete = await clarify.clarify_node("还没想好", history, first["travel_request"])
     assert incomplete["action"] == "ask"
-    assert incomplete["missing_fields"] == ["days"]
-    ready = await clarify.clarify_node("3天", history, incomplete["travel_request"])
-    assert ready["action"] == "ready"
-    assert ready["travel_request"] == {"destination": "成都", "days": 3, "budget_total": 0, "pace": "moderate"}
+    assert "days" in incomplete["missing_fields"]
+    revised = await clarify.clarify_node("3天", history, incomplete["travel_request"])
+    assert revised["action"] == "ask" and "days" not in revised["missing_fields"]
+    assert revised["travel_request"] == {"destination": "成都", "days": 3}
 
 
 def test_version_index_migration_preserves_legacy_snapshots():

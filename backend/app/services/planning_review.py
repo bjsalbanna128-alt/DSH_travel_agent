@@ -18,6 +18,8 @@ from app.services.notifications import enqueue_trip_confirmation, wake_delivery
 from app.services.planning_quality import annotate, assess, save_report, with_poi_identity
 from app.services.scenic_restrictions import restriction_snapshot
 from app.services.trip_store import (
+    TripDraftConflict,
+    TripDraftExists,
     TripRevisionConflict,
     TripThreadConflict,
     apply_draft_decision,
@@ -168,7 +170,8 @@ def _merge_day_change(day: dict, change: DayChange, pace: str) -> dict:
 
 
 async def persist_draft(
-    sessions, user_id: str, thread_id: str, state: dict, interrupts: tuple
+    sessions, user_id: str, thread_id: str, state: dict, interrupts: tuple,
+    *, replace_draft_id: str | None = None, replace_draft_version: int | None = None,
 ) -> dict:
     approval = interrupts[0].value
     try:
@@ -179,10 +182,18 @@ async def persist_draft(
             rules = state.get("restriction_snapshot") or await restriction_snapshot(destination, db)
             status, findings = assess(itinerary, {**request, "destination": destination}, rules)
             try:
-                trip = await save_trip(db, thread_id, {**state, "itinerary": annotate(itinerary, findings)},
-                                       user_id, status="draft")
+                trip = await save_trip(
+                    db, thread_id, {**state, "itinerary": annotate(itinerary, findings)},
+                    user_id, status="draft",
+                    replace_draft_id=replace_draft_id,
+                    replace_draft_version=replace_draft_version,
+                )
             except (TripThreadConflict, IntegrityError) as exc:
                 raise ReviewError(409, "该规划会话已有行程，请打开原行程或新建规划") from exc
+            except TripDraftExists as exc:
+                raise ReviewError(409, "已有待确认草稿，需要先同意替换才能生成新草稿") from exc
+            except TripDraftConflict as exc:
+                raise ReviewError(409, "待确认草稿已经变化，请重新查看后再开始") from exc
             await save_report(db, trip.id, trip.version, trip.destination, "initial", status, findings)
             return {
                 **approval,

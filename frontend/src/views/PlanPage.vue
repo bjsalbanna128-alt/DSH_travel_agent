@@ -14,10 +14,10 @@ const phaseDisplay = computed(() => {
   return store.progress.current_phase || '规划中...'
 })
 
-function goHome() {
+function goHome(newTrip = false) {
   store.cancelPlanning()
   store.reset()
-  store.resetClarify()
+  if (newTrip) store.resetClarify()
   router.push('/')
 }
 
@@ -33,7 +33,7 @@ function goToDetail() {
   <div class="plan-page">
     <!-- Header -->
     <div class="plan-header">
-      <el-button text @click="goHome">← 重新规划</el-button>
+      <el-button text @click="goHome()">← 返回对话</el-button>
       <div class="header-info">
         <span class="query-label">{{ store.userQuery }}</span>
       </div>
@@ -63,7 +63,7 @@ function goToDetail() {
             :title="store.pendingApproval ? '草稿已生成，待确认' : '行程已确认'">
             <template #extra>
               <el-button type="primary" @click="goToDetail">查看详情</el-button>
-              <el-button @click="goHome">规划新行程</el-button>
+              <el-button @click="goHome(true)">规划新行程</el-button>
             </template>
           </el-result>
         </div>

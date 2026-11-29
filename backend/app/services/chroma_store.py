@@ -296,14 +296,17 @@ class ChromaStore:
     def search_similar_trips(
         self,
         query: str,
-        user_id: str = "",
+        user_id: str,
         k: int = 3,
     ) -> list[dict]:
-        """Retrieve similar past trips for context."""
+        """Retrieve similar past trips for context.
+
+        历史行程是私人记忆：没有身份就不查，避免跨账号检索（缺省身份不再是「查全库」）。
+        """
+        if not user_id:
+            return []
         q_embed = self._embed.embed_query(query)
-        where: dict[str, Any] = {}
-        if user_id:
-            where["user_id"] = user_id
+        where: dict[str, Any] = {"user_id": user_id}
 
         try:
             results = self._episodes.query(

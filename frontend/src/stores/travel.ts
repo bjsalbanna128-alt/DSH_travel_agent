@@ -1,11 +1,12 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import type {
   Itinerary, DayPlan, ApprovalRequest, ChatMessage,
   VersionInfo, ProgressInfo,
 } from '../types/travel'
 import { streamTravelPlanning, clarifyRequest, travelFetch } from '../api/travel'
-import type { ClarifyResponse } from '../api/travel'
+import type { ClarifyResponse, DialogRef } from '../api/travel'
+import { useAuthStore } from './auth'
 
 export const useTravelStore = defineStore('travel', () => {
   // ── State ──────────────────────────────────────────
@@ -30,11 +31,13 @@ export const useTravelStore = defineStore('travel', () => {
   const abortController = ref<AbortController | null>(null)
 
   // ── Clarification state ──
-  const clarifyMessages = ref<{ role: string; content: string }[]>([])
-  const clarifyTravelRequest = ref<Record<string, any> | null>(null)
+  const clarifyMessages = ref<{ role: string; content: string; newTrip?: boolean }[]>([])
+  const dialog = ref<ClarifyResponse | null>(null)
   const clarifyThreadId = ref<string | null>(null)
   const isClarifying = ref(false)
-  const isReady = ref(false)
+  const failedQuery = ref('')
+  const clarifyError = ref('')
+  const isReady = computed(() => dialog.value?.action === 'ready' && !!dialog.value.planning_summary)
 
   // ── Computed ───────────────────────────────────────
   const isStreaming = computed(() => progress.value.is_streaming)
@@ -52,46 +55,47 @@ export const useTravelStore = defineStore('travel', () => {
 
   // ── Clarification action ────────────────────────────
   let clarificationController: AbortController | undefined
-  let clarificationTurn = 1
-
   async function sendClarifyMessage(query: string) {
-    clarificationController?.abort()
+    if (isClarifying.value) return null
     const controller = new AbortController()
     clarificationController = controller
     clarifyThreadId.value ??= crypto.randomUUID()
     isClarifying.value = true
-    clarifyMessages.value.push({ role: 'user', content: query })
+    const retry = failedQuery.value === query
+    if (!retry || clarifyMessages.value.at(-1)?.content !== query) {
+      clarifyMessages.value.push({ role: 'user', content: query })
+    }
+    failedQuery.value = ''
+    clarifyError.value = ''
 
     try {
       const result: ClarifyResponse = await clarifyRequest({
         query,
         thread_id: clarifyThreadId.value,
-        turn: clarificationTurn,
+        turn: (dialog.value?.turn ?? 0) + 1,
       }, controller.signal)
       if (controller.signal.aborted) return null
 
-      clarifyMessages.value.push({ role: 'agent', content: result.message })
-      clarifyTravelRequest.value = result.travel_request
+      clarifyMessages.value.push({
+        role: 'agent', content: result.message,
+        newTrip: result.segment_start_turn === result.turn && result.turn > 1,
+      })
+      dialog.value = result
       clarifyThreadId.value = result.thread_id
-      clarificationTurn = result.turn + 1
-
-      if (result.action === 'ready') {
-        isReady.value = true
-        isClarifying.value = false
-      } else {
-        isClarifying.value = false
-      }
-
       return result
-    } catch (e: any) {
+    } catch (e: unknown) {
       if (controller.signal.aborted) return null
-      isClarifying.value = false
-      clarifyMessages.value.push({ role: 'agent', content: `抱歉，出错了：${e.message}` })
+      failedQuery.value = query
+      clarifyError.value = e instanceof Error ? e.message : '小游暂时无法回复，请重试'
       return null
+    } finally {
+      if (clarificationController === controller) isClarifying.value = false
     }
   }
 
-  function startPlanningWithRequest(query: string, travelRequest: Record<string, any>) {
+  function startPlanningWithRequest(query: string, travelRequest?: Record<string, any>, dialogRef?: DialogRef) {
+    if (progress.value.is_streaming) return false
+    abortController.value?.abort()
     userQuery.value = query
     threadId.value = crypto.randomUUID()
     currentTripId.value = null
@@ -110,39 +114,44 @@ export const useTravelStore = defineStore('travel', () => {
     addMessage('user', query)
 
     // Pass pre-filled travel_request to skip parse_request
-    abortController.value = streamTravelPlanningWithPrefill(query, travelRequest, threadId.value)
+    abortController.value = streamTravelPlanningWithPrefill(query, travelRequest, threadId.value, dialogRef)
+    return true
   }
 
   function startPlanningWithClarifiedRequest() {
-    if (!clarifyTravelRequest.value) return
-    startPlanningWithRequest(
-      clarifyMessages.value[0]?.content || '',
-      clarifyTravelRequest.value,
-    )
+    const current = dialog.value
+    if (!isReady.value || isClarifying.value || !current?.planning_summary) return false
+    return startPlanningWithRequest(current.planning_summary, undefined, { thread_id: current.thread_id, turn: current.turn })
   }
 
   // Wrapper that passes travel_request in the POST body
   function streamTravelPlanningWithPrefill(
     query: string,
-    travelRequest: Record<string, any>,
-    tid?: string,
+    travelRequest: Record<string, any> | undefined,
+    tid: string,
+    dialogRef?: DialogRef,
   ): AbortController {
     const controller = new AbortController()
 
     travelFetch('/api/v1/trips/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        query,
-        thread_id: tid || crypto.randomUUID(),
-        travel_request: travelRequest,
-      }),
+      body: JSON.stringify(dialogRef
+        ? { thread_id: tid, dialog_ref: dialogRef }
+        : { query, thread_id: tid, travel_request: travelRequest }),
       signal: controller.signal,
     })
       .then(async (response) => {
         if (!response.ok) {
-          progress.value.is_streaming = false
-          errors.value.push(`HTTP ${response.status}`)
+          const body = await response.json().catch(() => ({}))
+          if (controller.signal.aborted) return
+          const message = typeof body.detail === 'string' ? body.detail : `HTTP ${response.status}`
+          if (dialogRef && response.status === 409 && dialog.value?.thread_id === dialogRef.thread_id
+              && dialog.value.turn === dialogRef.turn) {
+            dialog.value = { ...dialog.value, action: 'ask', planning_summary: null }
+            clarifyError.value = message
+          }
+          dispatchPrefillEvent('error', { message })
           return
         }
         const reader = response.body!.getReader()
@@ -163,17 +172,17 @@ export const useTravelStore = defineStore('travel', () => {
             } else if (line.startsWith('data: ')) {
               try {
                 const data = JSON.parse(line.slice(6))
-                dispatchPrefillEvent(currentEvent, data)
+                if (!controller.signal.aborted) dispatchPrefillEvent(currentEvent, data)
               } catch { /* skip */ }
             }
           }
         }
+        if (!controller.signal.aborted && progress.value.is_streaming) {
+          dispatchPrefillEvent('error', { message: '规划连接已断开，请返回对话重试。' })
+        }
       })
       .catch((err) => {
-        if (err.name !== 'AbortError') {
-          progress.value.is_streaming = false
-          errors.value.push(err.message)
-        }
+        if (!controller.signal.aborted && err.name !== 'AbortError') dispatchPrefillEvent('error', { message: err.message })
       })
 
     return controller
@@ -219,22 +228,18 @@ export const useTravelStore = defineStore('travel', () => {
     }
   }
 
-  function continueClarify() {
-    // Allow user to add more info after ready
-    isReady.value = false
-    isClarifying.value = false
-  }
-
   function resetClarify() {
     clarificationController?.abort()
     clarificationController = undefined
-    clarificationTurn = 1
     clarifyMessages.value = []
-    clarifyTravelRequest.value = null
+    dialog.value = null
     clarifyThreadId.value = null
     isClarifying.value = false
-    isReady.value = false
+    clarifyError.value = ''
+    failedQuery.value = ''
   }
+  const auth = useAuthStore()
+  watch(() => auth.sessionVersion, resetClarify, { flush: 'sync' })
 
   function startPlanning(query: string) {
     if (progress.value.is_streaming) return
@@ -351,8 +356,8 @@ export const useTravelStore = defineStore('travel', () => {
     progress, itinerary, dayPlans, pendingApproval,
     messages, versions, currentVersion, errors,
     isStreaming, totalDays,
-    clarifyMessages, clarifyTravelRequest, clarifyThreadId, isClarifying, isReady,
-    sendClarifyMessage, startPlanningWithClarifiedRequest, startPlanningWithRequest, continueClarify,
+    clarifyMessages, dialog, clarifyThreadId, isClarifying, isReady, clarifyError, failedQuery,
+    sendClarifyMessage, startPlanningWithClarifiedRequest, startPlanningWithRequest,
     startPlanning, cancelPlanning, rollback, reset, resetClarify, addMessage,
   }
 })

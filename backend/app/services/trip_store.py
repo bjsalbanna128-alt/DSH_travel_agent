@@ -15,6 +15,71 @@ class TripRevisionConflict(Exception):
     """The trip status or version changed before the decision could be saved."""
 
 
+class TripDraftExists(Exception):
+    """该账号已有待确认草稿，且本次没有同意替换。"""
+
+    def __init__(self, draft: dict):
+        super().__init__("account already has an active draft")
+        self.draft = draft
+
+
+class TripDraftConflict(Exception):
+    """要替换的草稿在写入前已经变化。"""
+
+    def __init__(self, draft: dict | None):
+        super().__init__("active draft changed")
+        self.draft = draft
+
+
+DRAFT = "draft"
+COMPLETED = "completed"
+ARCHIVED = "archived"
+
+
+def draft_summary(trip: dict) -> dict:
+    """给前端做「已有待确认草稿」提示的摘要。"""
+    return {
+        "id": trip["id"],
+        "version": trip["version"],
+        "title": trip["title"],
+        "destination": trip["destination"],
+        "updated_at": trip["updated_at"],
+    }
+
+
+async def find_active_draft(db: AsyncSession, user_id: str) -> dict | None:
+    """本人当前唯一的活动草稿。"""
+    trip = await db.scalar(
+        select(Trip)
+        .where(Trip.user_id == user_id, Trip.status == DRAFT)
+        .order_by(desc(Trip.updated_at), desc(Trip.id))
+    )
+    return _trip_to_dict(trip) if trip else None
+
+
+async def draft_precondition(
+    db: AsyncSession, user_id: str,
+    replace_draft_id: str | None, replace_draft_version: int | None,
+) -> dict | None:
+    """开始生成前的检查：无草稿放行；有草稿要求显式同意且版本未变。"""
+    active = await find_active_draft(db, user_id)
+    if active is None:
+        return None
+    if replace_draft_id is None:
+        return {
+            "code": "draft_exists",
+            "message": "已有待确认草稿《" + (active["title"] or "未命名") + "》，新草稿生成成功后将归档。",
+            "draft": draft_summary(active),
+        }
+    if active["id"] != replace_draft_id or active["version"] != replace_draft_version:
+        return {
+            "code": "draft_changed",
+            "message": "待确认草稿已经变化，请重新查看后再开始。",
+            "draft": draft_summary(active),
+        }
+    return None
+
+
 async def save_trip(
     db: AsyncSession,
     thread_id: str,
@@ -22,8 +87,14 @@ async def save_trip(
     user_id: str,
     *,
     status: str = "completed",
+    replace_draft_id: str | None = None,
+    replace_draft_version: int | None = None,
 ) -> Trip:
-    """Create or update a trip record."""
+    """Create or update a trip record.
+
+    新建草稿时按账号收口：已有活动草稿必须带显式同意（ID + 版本），
+    并在同一事务里把它转成 archived；没有同意或版本变化直接抛错。
+    """
     # Check if trip already exists for this thread_id
     result = await db.execute(
         select(Trip).where(Trip.thread_id == thread_id)
@@ -38,6 +109,22 @@ async def save_trip(
     if existing:
         await _write_revision(db, existing, itinerary, "重新保存行程", travel_request=travel_request)
         return existing
+
+    if status == DRAFT:
+        active = await find_active_draft(db, user_id)
+        if active is not None:
+            if replace_draft_id is None:
+                raise TripDraftExists(active)
+            if active["id"] != replace_draft_id or active["version"] != replace_draft_version:
+                raise TripDraftConflict(active)
+            archived = await db.execute(
+                update(Trip)
+                .where(Trip.id == active["id"], Trip.user_id == user_id,
+                       Trip.status == DRAFT, Trip.version == active["version"])
+                .values(status=ARCHIVED, updated_at=datetime.utcnow())
+            )
+            if archived.rowcount != 1:
+                raise TripDraftConflict(active)
 
     itinerary = {**itinerary, "version": 1}
     trip = Trip(
@@ -156,20 +243,40 @@ async def apply_draft_decision(
     return trip, itinerary is None
 
 
+LIST_ALL = "all"
+LIST_ACTIVE = "active"
+
+
+def _list_filter(query, user_id: str, status: str | None):
+    """列表与计数共用同一套归属与状态过滤，避免口径漂移。"""
+    query = query.where(Trip.user_id == user_id)
+    if status in (None, "", LIST_ACTIVE):
+        return query.where(Trip.status != ARCHIVED)
+    if status == LIST_ALL:
+        return query
+    return query.where(Trip.status == status)
+
+
 async def list_trips(
     db: AsyncSession,
     user_id: str,
     limit: int = 20,
+    offset: int = 0,
+    status: str | None = None,
 ) -> list[dict]:
-    """List recent trips for a user."""
+    """List trips for a user, newest first, stable id as tie-breaker."""
     result = await db.execute(
-        select(Trip)
-        .where(Trip.user_id == user_id)
-        .order_by(desc(Trip.updated_at))
-        .limit(limit)
+        _list_filter(select(Trip), user_id, status)
+        .order_by(desc(Trip.updated_at), desc(Trip.id))
+        .offset(max(0, offset))
+        .limit(max(0, limit))
     )
-    trips = result.scalars().all()
-    return [_trip_to_dict(t) for t in trips]
+    return [_trip_to_dict(t) for t in result.scalars().all()]
+
+
+async def count_trips(db: AsyncSession, user_id: str, status: str | None = None) -> int:
+    """真实总数：与列表使用同一过滤条件。"""
+    return int(await db.scalar(_list_filter(select(func.count(Trip.id)), user_id, status)) or 0)
 
 
 async def get_trip_versions(
@@ -202,7 +309,7 @@ async def rollback_trip(
     trip = await _find_owned_trip(db, trip_id, user_id)
     if trip is None:
         return None
-    if trip.status == "draft":
+    if trip.status != COMPLETED:
         raise TripRevisionConflict
 
     # Find the version
@@ -225,7 +332,7 @@ async def update_trip(
     trip = await _find_owned_trip(db, trip_id, user_id)
     if not trip:
         return None
-    if trip.status == "draft":
+    if trip.status != COMPLETED:
         raise TripRevisionConflict
 
     await _write_revision(db, trip, itinerary, "手动编辑")
@@ -242,6 +349,8 @@ def _trip_to_dict(trip: Trip) -> dict:
         "duration_days": trip.duration_days,
         "budget_total": trip.budget_total,
         "status": trip.status,
+        "archived": trip.status == ARCHIVED,
+        "archived": trip.status == ARCHIVED,
         "travel_request": trip.travel_request,
         "itinerary": trip.itinerary,
         "version": trip.version,

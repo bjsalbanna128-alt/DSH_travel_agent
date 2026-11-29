@@ -3,10 +3,11 @@
 import logging
 import uuid
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from app.api.deps import CurrentUserId
+from app.api.support import no_store
 from app.db import database
 from app.graph.nodes.clarify import clarify_node
 from app.services.ai_dialog import DialogError
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["chat"])
 
 
-@router.post("/v1/chat/clarify")
+@router.post("/v1/chat/clarify", dependencies=[Depends(no_store)])
 async def clarify(request: Request, _user_id: CurrentUserId):
     """Multi-turn clarification endpoint. Returns ask/ready with updated travel_request."""
     body = await request.json()
@@ -42,4 +43,4 @@ async def clarify(request: Request, _user_id: CurrentUserId):
         )
     except DialogError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
-    return JSONResponse({**result, "thread_id": thread_id})
+    return {**result, "thread_id": thread_id}

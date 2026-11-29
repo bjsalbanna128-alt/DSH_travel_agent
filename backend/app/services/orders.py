@@ -20,7 +20,7 @@ from app.db.models import User
 from app.db.resource_models import OfferAllocation, PriceOffer, Product, Supplier
 from app.db.support_models import Ticket
 from app.config import settings
-from app.services import demo_points, fleet_capacity, fleet_sales, stock
+from app.services import demo_points, fleet_capacity, fleet_sales, fulfillment, stock
 from app.services.member_privacy import MemberPrivacy, mask_number, normalize_document
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -342,6 +342,26 @@ async def approve_order(
     await db.flush()
 
 
+async def complete_order(db: AsyncSession, order_id: str, *, operator_id: str, operator_name: str) -> Order:
+    """Complete a confirmed order within the caller's write transaction."""
+    order = await get_order(db, order_id, lock=True)
+    if order.status != "confirmed":
+        raise HTTPException(409, {"message": "只有已确认的订单可以完成。", "status": order.status})
+    blockers = await fulfillment.order_completion_blockers(db, order.id)
+    if not blockers["ok"]:
+        raise HTTPException(409, {
+            "message": "仍有未完成的履约任务，或没有任何实际完成的任务。",
+            "total": blockers["total"], "completed": blockers["completed"],
+            "unfinished": [task.id for task in blockers["unfinished"]],
+        })
+    order.status = "completed"
+    order.version += 1
+    await _event(db, order, "completed", from_status="confirmed",
+                 actor_id=operator_id, actor_name=operator_name)
+    await db.flush()
+    return order
+
+
 async def _start_refund(
     db: AsyncSession, order: Order, *, reason: str, now: datetime,
 ) -> OrderRefund:
@@ -642,14 +662,6 @@ def order_summary(order, paid_at, clock):
         "waiting_minutes": waiting, "review_alert_minutes": threshold,
         "review_overdue": order.status == "paid_pending_review" and paid_at is not None and waiting >= threshold,
     }
-
-
-async def record_completion(db: AsyncSession, order: Order, *, operator_id: str | None = None,
-                            operator_name: str | None = None) -> None:
-    """Write the single completion event after the fulfillment guard passes."""
-    await _event(db, order, "completed", from_status="confirmed",
-                 actor_id=operator_id, actor_name=operator_name)
-    await db.flush()
 
 
 async def list_orders(

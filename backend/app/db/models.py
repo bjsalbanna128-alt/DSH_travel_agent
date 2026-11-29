@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import CheckConstraint, Column, String, Integer, Float, DateTime, Index, JSON, Text
+from sqlalchemy import CheckConstraint, Column, String, Integer, Float, DateTime, Index, JSON, Text, text, text
 from sqlalchemy.dialects.sqlite import JSON as SQLiteJSON
 
 from app.db.database import Base
@@ -39,6 +39,12 @@ class Trip(Base):
     __tablename__ = "trips"
     __table_args__ = (
         Index("ix_trips_user_status_updated", "user_id", "status", "updated_at"),
+        # 每位游客最多一份待确认草稿；已确认行程与归档草稿不限数量。
+        Index(
+            "uq_trips_active_draft_per_user", "user_id", unique=True,
+            sqlite_where=text("status = 'draft'"),
+            postgresql_where=text("status = 'draft'"),
+        ),
     )
 
     id = Column(String(36), primary_key=True, default=_gen_id)
@@ -48,7 +54,7 @@ class Trip(Base):
     destination = Column(String(100), default="")
     duration_days = Column(Integer, default=0)
     budget_total = Column(Float, default=0.0)
-    status = Column(String(20), default="draft")  # draft | completed
+    status = Column(String(20), default="draft")  # draft | completed | archived（归档只读） | archived（归档只读）
     travel_request = Column(JSON, default=dict)
     itinerary = Column(JSON, default=dict)
     version = Column(Integer, default=1)

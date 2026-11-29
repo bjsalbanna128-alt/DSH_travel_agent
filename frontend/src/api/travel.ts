@@ -20,13 +20,35 @@ export async function travelFetch(url: string, init?: RequestInit): Promise<Resp
 
 // ── Clarification ─────────────────────────────────────
 
+export interface DialogRef { thread_id: string; turn: number }
+
+export const dialogFieldLabels: Record<string, string> = {
+  departure_city: '出发地', destination: '目的地', travel_time: '出发日期',
+  days: '游玩天数', traveler_count: '出行人数', budget_total: '整趟总预算', intent: '旅行调整方式',
+}
+
+export interface DialogFacts {
+  departure_city?: string
+  destination?: string
+  travel_time?: string
+  days?: number
+  traveler_count?: number
+  budget_kind?: 'amount' | 'unlimited'
+  budget_total?: number
+  preferences?: string[]
+  special_requirements?: string[]
+}
+
 export interface ClarifyResponse {
   action: 'ask' | 'ready'
   message: string
-  travel_request: Record<string, any>
+  travel_request: DialogFacts
   missing_fields: string[]
   turn: number
   thread_id: string
+  segment_start_turn: number
+  pending: { field: string; reason: string }[]
+  planning_summary: string | null
 }
 
 export interface ClarifyInput {

@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from app.api.deps import CurrentOperator, DbSession, WriteDbSession
 from app.api.support import no_store
-from app.graph.nodes.clarify import extract_answers
+from app.db import database
 from app.schemas.ai_dialog import DialogRevision, SaveDialog, TrialDialog
 from app.services.ai_dialog import DialogError, change_dialog, get_dialog, trial_dialog
 
@@ -31,8 +31,8 @@ async def publish_dialog(payload: DialogRevision, account: CurrentOperator, db: 
 
 
 @router.post("/trial")
-async def simulate_dialog(payload: TrialDialog, account: CurrentOperator, db: DbSession):
+async def simulate_dialog(payload: TrialDialog, account: CurrentOperator):
     try:
-        return await trial_dialog(db, account.id, payload, extract_answers)
+        return await trial_dialog(database.async_session, account.id, payload)
     except DialogError as exc:
         raise HTTPException(exc.status, str(exc)) from exc

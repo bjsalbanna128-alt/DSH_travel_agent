@@ -53,6 +53,7 @@ async def init_db():
     from app.db.stock_migration import ensure_stock_columns
     from app.db.template_models import ItineraryTemplate, ItineraryTemplateVersion  # noqa: F401
     from app.db.trip_operator_migration import ensure_trip_operator_support
+    from app.db.draft_migration import ensure_single_active_draft
     from app.db.trip_version_migration import ensure_trip_version_index
     from app.db.user_role_migration import ensure_user_role_column
     from app.services.ai_dialog import seed_dialog
@@ -69,6 +70,7 @@ async def init_db():
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(ensure_user_role_column)
         await conn.run_sync(ensure_trip_version_index)
+        await conn.run_sync(ensure_single_active_draft)
         await conn.run_sync(ensure_trip_operator_support)
         await conn.run_sync(ensure_order_traveler_ciphertext)
         await migrate_old_points(conn)

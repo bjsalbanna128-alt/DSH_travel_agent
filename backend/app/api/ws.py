@@ -15,7 +15,7 @@ from app.db import database
 from app.db.database import async_session
 from app.graph.travel_graph import AGENT_DISPLAY_NAMES, planning_config, travel_graph
 from app.graph.nodes.clarify import clarify_node
-from app.services.ai_dialog import DialogError
+from app.services.ai_dialog import DialogError, claim_planning
 from app.services.planning_review import (
     DraftDecision, ReviewError, persist_draft, remember_confirmed_trip, review_draft,
 )
@@ -191,6 +191,12 @@ async def websocket_chat(ws: WebSocket, thread_id: str):
                     continue
                 query = msg.get("query", "")
                 prefill = msg.get("travel_request", None)
+                if "dialog_ref" in msg:
+                    try:
+                        query, prefill = await claim_planning(database.async_session, user_id, thread_id, msg["dialog_ref"])
+                    except DialogError as exc:
+                        await event_queue.put({"type": "error", "message": str(exc), "status": exc.status})
+                        continue
 
                 if not query:
                     await event_queue.put({"type": "error", "message": "query is required"})
@@ -261,10 +267,10 @@ async def websocket_chat(ws: WebSocket, thread_id: str):
                         user_input=user_input,
                         history=history,
                         travel_request=travel_request,
-                        sessions=database.async_session, user_id=user_id, thread_id=thread_id,
+                        sessions=database.async_session, user_id=user_id, thread_id=msg.get("thread_id", thread_id),
                         expected_turn=msg.get("turn"),
                     )
-                    result["thread_id"] = thread_id
+                    result.setdefault("thread_id", msg.get("thread_id", thread_id))
                     await event_queue.put({"type": "clarify", **result})
                 except DialogError as e:
                     await event_queue.put({"type": "error", "message": str(e), "status": e.status})

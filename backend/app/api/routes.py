@@ -26,11 +26,20 @@ async def get_trip(trip_id: str, user_id: CurrentUserId, db: AsyncSession = Depe
 async def list_trips(
     user_id: CurrentUserId,
     limit: int = 20,
+    offset: int = 0,
+    status: str | None = None,
     db: AsyncSession = Depends(get_db),
 ):
-    """List recent trips for a user."""
-    trips = await trip_store.list_trips(db, user_id=user_id, limit=limit)
-    return {"trips": trips, "total": len(trips)}
+    """List a user's trips with real totals.
+
+    默认只列有效行程（唯一待确认草稿 + 已确认），归档草稿不计数；
+    status=archived 可按原链接只读回查，status=all 才包含归档。
+    """
+    limit = max(1, min(limit, 100))
+    offset = max(0, offset)
+    trips = await trip_store.list_trips(db, user_id=user_id, limit=limit, offset=offset, status=status)
+    total = await trip_store.count_trips(db, user_id, status=status)
+    return {"trips": trips, "total": total, "limit": limit, "offset": offset}
 
 
 @router.post("/trips/{trip_id}/decision")
