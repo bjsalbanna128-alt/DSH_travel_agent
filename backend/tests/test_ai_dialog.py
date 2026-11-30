@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -85,7 +85,9 @@ def test_bare_departure_city_survives_model_mistag_and_same_turn_retry(api, mode
 
     monkeypatch.setattr(ai_dialog.DeepSeekProvider, "chat", scripted)
     assert ok(post(api, "city-short", opening))["travel_request"] == {"destination": "北京"}
-    assert post(api, "city-short", "丽水", 2).status_code == 503
+    missed = ok(post(api, "city-short", "丽水", 2))
+    assert missed["clarify"]["reason"] == "unclear" and missed["turn"] == 1
+    assert missed["travel_request"] == {"destination": "北京"}
     response = ok(post(api, "city-short", "丽水", 2))
     assert response["travel_request"] == {"destination": "北京", "departure_city": "丽水"}
     assert "departure_city" not in response["missing_fields"]
@@ -238,7 +240,8 @@ def test_invalid_core_value_still_allows_retrying_the_same_turn(api, model):
     query = "去三亚五天，2个大人和1个孩子"
     changes = {"destination": "三亚", "party": {"adults": 2, "children": 1, "elderly": 0}}
     model.proposals[query] = {"intent": "update", "changes": {**changes, "days": "5"}}
-    assert post(api, "optional-details", query).status_code == 503
+    missed = ok(post(api, "optional-details", query))
+    assert missed["clarify"]["reason"] == "unclear" and missed["travel_request"] == {}
 
     model.proposals[query] = {"intent": "update", "changes": {**changes, "days": 5}}
     result = ok(post(api, "optional-details", query))
@@ -383,8 +386,9 @@ def test_chat_failure_retries_and_equal_thread_isolation(api, model, monkeypatch
     original = ready(api, model)
     model.proposals["坏结果"] = '{"intent":"update","changes":{'
     model.proposals["模型断开"] = LLMCallError("offline")
-    assert post(api, "dialog", "坏结果", 4).status_code == 503
-    assert post(api, "dialog", "模型断开", 4).status_code == 503
+    for text in ("坏结果", "模型断开"):
+        missed = ok(post(api, "dialog", text, 4))
+        assert missed["clarify"]["reason"] == "unclear" and missed["turn"] == 3
     original_reply = ai_dialog.reply
 
     async def race(query, *args):
@@ -416,14 +420,17 @@ def test_invalid_date_reply_and_timeout_do_not_write_the_turn(api, model, monkey
         return await previous_chat(self, **kwargs)
 
     monkeypatch.setattr(ai_dialog.DeepSeekProvider, "chat", wrong_date)
-    assert post(api, "dialog", "只把日期改到12月8日", 4).status_code == 503
+    wrong = ok(post(api, "dialog", "只把日期改到12月8日", 4))
+    assert wrong["clarify"]["fallback"] is True and wrong["clarify"]["settled"] is False
+    assert wrong["turn"] == 3
 
     async def delayed(self, **kwargs):
         await asyncio.sleep(10)
 
     monkeypatch.setattr(ai_dialog, "MODEL_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(ai_dialog.DeepSeekProvider, "chat", delayed)
-    assert post(api, "dialog", "只把日期改到12月8日", 4).status_code == 503
+    late = ok(post(api, "dialog", "只把日期改到12月8日", 4))
+    assert late["clarify"]["retryable"] is True and late["turn"] == 3
     monkeypatch.setattr(ai_dialog, "MODEL_TIMEOUT_SECONDS", 35)
     monkeypatch.setattr(ai_dialog.DeepSeekProvider, "chat", previous_chat)
     latest = ok(post(api, "dialog", "我真帅", 4))
@@ -599,3 +606,5 @@ def test_sse_handoff_is_authoritative_and_mcp_direct_remains_compatible(api, mod
     direct = api.post(STREAM, headers=auth("guest"), json={"query": "MCP 直连北京", "thread_id": "mcp"})
     assert direct.status_code == 200 and observed[-1]["messages"][0].content == "MCP 直连北京"
     assert not observed[-1].get("skip_parse")
+
+

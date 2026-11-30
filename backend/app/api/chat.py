@@ -42,5 +42,7 @@ async def clarify(request: Request, _user_id: CurrentUserId):
             expected_turn=body.get("turn"),
         )
     except DialogError as exc:
-        raise HTTPException(exc.status, str(exc)) from exc
+        # reason 为空时 detail 仍是纯字符串，保持对旧调用方的兼容；
+        # 带 reason 时返回 {message, reason, retryable}，供客户端区分「连不上」与「没听懂」。
+        raise HTTPException(exc.status, exc.detail) from exc
     return {**result, "thread_id": thread_id}
