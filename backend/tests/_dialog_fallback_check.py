@@ -108,6 +108,23 @@ async def scenario_unclear_counter_resets():
     check("正常一轮后计数归零", new_state["unclear_count"] == 0, str(new_state["unclear_count"]))
 
 
+
+async def scenario_candidates():
+    StubProvider.mode = "down"
+    cold = state_with_city_role()
+    _, first = await service.reply("嗯？", INITIAL_DIALOG, cold, 2, REFERENCE)
+    check("第一次没听懂不给候选", first["candidates"] == [], str(first["candidates"]))
+    warm = state_with_city_role()
+    warm["unclear_count"] = 1
+    _, second = await service.reply("嗯？", INITIAL_DIALOG, warm, 3, REFERENCE)
+    check("第二次没听懂给城市角色候选",
+          second["candidates"] == ["目的地是舟山", "出发地是舟山"], str(second["candidates"]))
+    check("候选时可继续追问", "出发地" in second["message"] and "目的地" in second["message"], second["message"])
+    blank = facts.empty_state()
+    blank["unclear_count"] = 2
+    _, none = await service.reply("嗯？", INITIAL_DIALOG, blank, 3, REFERENCE)
+    check("无可推导候选时为空", none["candidates"] == [], str(none["candidates"]))
+
 async def main():
     original = service.DeepSeekProvider
     service.DeepSeekProvider = StubProvider
@@ -117,6 +134,7 @@ async def main():
         await scenario_unparsed_query()
         await scenario_ready_summary()
         await scenario_unclear_counter_resets()
+        await scenario_candidates()
     finally:
         service.DeepSeekProvider = original
 
@@ -128,6 +146,7 @@ async def main():
 
 
 asyncio.run(main())
+
 
 
 

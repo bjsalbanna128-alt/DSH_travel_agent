@@ -195,26 +195,43 @@ _PROMPTS = {
 }
 
 
-def _fallback_reply(state, *, missing, summary):
+def _fallback_candidates(state):
+    """连续没听懂时给几个能直接点的说法，必须能被下一轮的解析逻辑接住。"""
+    city_role = state["pending"].get("city_role") or {}
+    city = city_role.get("city")
+    if city:
+        return [f"目的地是{city}", f"出发地是{city}"]
+    pending_date = state["pending"].get("travel_time") or {}
+    options = [day for day in pending_date.get("options", []) if day]
+    if options:
+        return [f"{facts.display_date(day)}出发" for day in options[:3]]
+    return []
+
+
+def _fallback_reply(state, *, missing, summary, unclear_count):
     """模型不可用时用模板继续这一轮，绝不让对话因为模型抖动而中断。
 
-    返回 (message, focus)：message 必须是一句能继续问下去的话，
-    focus 是这句话实际在问的字段，供下一轮城市/日期归位使用。
+    返回 (message, focus, candidates)：message 必须是一句能继续问下去的话，
+    focus 是这句话实际在问的字段，供下一轮城市/日期归位使用；
+    candidates 只在连续没听懂时给，内容是可以直接被解析的完整说法。
     """
     if summary is not None:
-        return "好的，这些条件我都记下了。想开始规划时点界面上的开始就行。", None
+        return "好的，这些条件我都记下了。想开始规划时点界面上的开始就行。", None, []
     pending_date = state["pending"].get("travel_time")
     if pending_date:
         options = [facts.display_date(day) for day in pending_date.get("options", []) if day]
         if options:
-            return f"出发日期我还没对上，你是想按{'、'.join(options)}里的哪天出发？", "travel_time"
+            return f"出发日期我还没对上，你是想按{'、'.join(options)}里的哪天出发？", "travel_time", []
     field = missing[0] if missing else next(iter(state["pending"]), None)
+    candidates = _fallback_candidates(state) if unclear_count >= 1 else []
     if field in _PROMPTS:
-        return f"刚没太听清，先确认一下：{_PROMPTS[field]}", field
-    label = facts.LABELS.get(field, "") if field else ""
-    if label:
-        return f"刚没太听清，能再说一下{label}吗？", field
-    return "我还需要再确认几项出行安排，能换个说法再讲一遍吗？", None
+        message = f"刚没太听清，先确认一下：{_PROMPTS[field]}"
+    else:
+        label = facts.LABELS.get(field, "") if field else ""
+        message = f"刚没太听清，能再说一下{label}吗？" if label else "我还需要再确认几项出行安排，能换个说法再讲一遍吗？"
+    if candidates:
+        message += "也可以直接点下面的说法。"
+    return message, field, candidates
 
 
 def _verify_reply(message, state, reference, *, date_changed):
@@ -274,6 +291,8 @@ async def reply(query, config, state, turn, reference):
                     or state["pending"].get("travel_time") != previous["pending"].get("travel_time"))
     missing = facts.missing_fields(state["facts"])
     summary = _summary_if_ready(state)
+    unclear_count = int(state.get("unclear_count") or 0) + 1 if misunderstood else 0
+    candidates: list[str] = []
     current_dates = [state["facts"]["travel_time"]] if state["facts"].get("travel_time") else [
         *state["pending"].get("travel_time", {}).get("options", []),
         *([state["pending"]["travel_time"]["date"]] if state["pending"].get("travel_time", {}).get("date") else []),
@@ -289,6 +308,8 @@ async def reply(query, config, state, turn, reference):
             question = date_label + "或".join(dates_to_repeat) + "。" + question
         message = question + "请重新说一下从哪儿出发、到哪儿玩，例如「从……出发，去……玩」。"
         focus = None
+        if unclear_count >= 2:
+            candidates = _fallback_candidates(state)
     else:
         try:
             async with asyncio.timeout(MODEL_TIMEOUT_SECONDS):
@@ -311,15 +332,18 @@ async def reply(query, config, state, turn, reference):
         except (AgentError, ValueError, TimeoutError) as exc:
             # 回复生成失败同样降级：本轮的抽取结果保留，换成一句能继续问下去的模板问题。
             logger.info("Dialog reply unavailable (%s); using template", type(exc).__name__)
-            message, focus = _fallback_reply(state, missing=missing, summary=summary)
+            message, focus, candidates = _fallback_reply(
+                state, missing=missing, summary=summary, unclear_count=unclear_count)
             unavailable = True
 
+    if misunderstood and not candidates and unclear_count >= 2:
+        # 抽取失败但回复正常生成时，也要在第二次没听懂后给出可点说法。
+        candidates = _fallback_candidates(state)
     if focus is None and proposal.intent == "chat" and "city_role" not in state["pending"]:
         focus = previous["focus"]
     # 这一轮是否算「已经确认」：没听懂不确认；回复走模板且本轮事实完全来自模型时也不确认，
     # 让游客可以原样重发。纯规则轮的结论可靠，即使回复模板化也保留。
     settled = not (misunderstood or (unavailable and not deterministic))
-    unclear_count = int(state.get("unclear_count") or 0) + 1 if misunderstood else 0
     state = {**state, "focus": focus, "unclear_count": unclear_count,
              "recent": [*state["recent"],
                         {"role": "user", "content": query[:1000]},
@@ -328,6 +352,8 @@ async def reply(query, config, state, turn, reference):
         "action": "ready" if summary else "ask", "message": message, "travel_request": state["facts"],
         "missing_fields": missing, "turn": turn, "segment_start_turn": state["segment_start_turn"],
         "pending": _public_pending(state), "planning_summary": summary,
+        # candidates：连续没听懂时给出的可点说法，点一下就是一条正常的用户消息。
+        "candidates": candidates,
         # reason=unclear 表示没听懂；fallback 表示回复走了模板；
         # settled=false 时这一轮不占用轮次，客户端可以原样重发。
         "clarify": {"reason": "unclear" if misunderstood else None,
