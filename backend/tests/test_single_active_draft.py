@@ -6,11 +6,11 @@ from secrets import token_hex
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.pool import NullPool
 
-from app.api import deps, routes
+from app.api import deps, routes, sse
 from app.config import settings
 from app.db import database
 from app.db.draft_migration import ensure_single_active_draft
@@ -194,6 +194,7 @@ async def check_migration_collapses_legacy_drafts(sessions, client):
     now = datetime.utcnow()
     async with sessions.begin() as db:
         # 直接写库，模拟约束上线前的存量多草稿
+        await db.execute(text("DROP INDEX uq_trips_active_draft_per_user"))
         db.add_all([
             Trip(id="legacy-1", user_id=OWNER, thread_id="legacy-t1", title="旧1",
                  status="draft", version=1, itinerary=itinerary("旧1"),
@@ -240,6 +241,22 @@ async def check_stream_rejects_without_consent(sessions, client):
     assert stale.json()["detail"]["code"] == "draft_changed"
     assert (await status_of(sessions, first)) == "draft"
 
+    async with sessions.begin() as db:
+        await apply_draft_decision(db, first, OWNER, version)
+    closed = client.post(
+        f"{TRIPS}/stream",
+        json={"query": "我想去成都", "thread_id": "t-new-3",
+              "replace_draft_id": first, "replace_draft_version": version},
+        headers=auth(),
+    )
+    assert closed.status_code == 409, closed.text
+    assert closed.json()["detail"]["code"] == "draft_changed"
+    assert closed.json()["detail"]["draft"] is None
+    with pytest.raises(TripDraftConflict):
+        await new_draft(sessions, "t-new-3", replace_draft_id=first, replace_draft_version=version)
+    assert (await status_of(sessions, first)) == "completed"
+    assert (await active_drafts(sessions)) == 0
+
 
 SCENARIOS = [
     check_first_draft_needs_no_consent,
@@ -260,7 +277,7 @@ def sessions(tmp_path, monkeypatch):
     )
     factory = async_sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(database, "engine", engine)
-    for module in (database, deps, routes):
+    for module in (database, deps, routes, sse):
         monkeypatch.setattr(module, "async_session", factory)
     monkeypatch.setattr(settings, "jwt_secret_key", token_hex(32))
     monkeypatch.setattr(settings, "pii_encryption_key", "unused-in-this-suite")

@@ -173,7 +173,8 @@ def empty_state(start=1):
 
 
 def _city_evidence(query, value):
-    return bool(value and (value in query or (value.endswith("市") and value[:-1] in query)))
+    name = (value or "").removesuffix("市")
+    return bool(name and name in query)
 
 
 CITY_FIELDS = ("departure_city", "destination")
@@ -209,6 +210,8 @@ def reply_focus(message, reported):
 
 
 def question_focus(state, query):
+    if "city_role" in state["pending"]:
+        return None
     if _city_short_text(query) is None:
         return state["focus"]
     for entry in reversed(state["recent"]):
@@ -237,6 +240,60 @@ def contextual_city_answer(query, proposal, focus):
     return None
 
 
+def pending_city_answer(state, query):
+    city = state["pending"].get("city_role", {}).get("city")
+    stated_role = re.fullmatch(r"(?:是\s*)?(出发地|目的地)[。！!，,\s]*", query)
+    if city and stated_role:
+        field = "departure_city" if stated_role[1] == "出发地" else "destination"
+        return {field: city}
+    return None
+
+
+_CITY_ROLE_CUES = {
+    "departure_city": (
+        r"(?:从|由|出发地(?:点|城市)?\s*(?:是|为|改成|改为|换成|换为|[:：])?)\s*$",
+        r"^\s*(?:出发|启程|动身|(?:是|作为)出发地)",
+    ),
+    "destination": (
+        r"(?:去|到|前往|飞往|抵达|回)(?:一?趟|一下)?\s*$"
+        r"|目的地\s*(?:是|为|改成|改为|换成|换为|[:：])?\s*$",
+        r"^\s*(?:是|作为)目的地",
+    ),
+}
+
+
+def _city_roles(query, city):
+    roles = set()
+    for mention in re.finditer(re.escape(city.removesuffix("市")) + r"市?", query):
+        before, after = query[:mention.start()], query[mention.end():]
+        for field, (prefix, suffix) in _CITY_ROLE_CUES.items():
+            if re.search(prefix, before) or re.match(suffix, after):
+                roles.add(field)
+        if re.search(r"在\s*$", before) and re.match(rf"\s*(?:{INTEGER}\s*天\s*)?(?:玩|旅游|旅行|逛|游览|度假)", after):
+            roles.add("destination")
+    return roles
+
+
+def _city_updates(query, proposal, city_answer):
+    if city_answer:
+        return city_answer, set()
+    updates, ambiguous = {}, set()
+    if _city_evidence(query, proposal.ambiguous_city):
+        ambiguous.add(proposal.ambiguous_city.removesuffix("市"))
+    for field in CITY_FIELDS:
+        city = getattr(proposal.changes, field)
+        if not _city_evidence(query, city) or city.removesuffix("市") in ambiguous:
+            continue
+        roles = _city_roles(query, city)
+        if field in roles:
+            updates[field] = city
+        elif len(roles) == 1:
+            updates.setdefault(next(iter(roles)), city)
+        else:
+            ambiguous.add(city.removesuffix("市"))
+    return updates, ambiguous
+
+
 def legacy_state(prior, history, turn, reference):
     """Read only values supported by user messages from an unmigrated session."""
     state = empty_state(max(1, turn - sum(row.get("role") == "user" for row in history)))
@@ -247,9 +304,11 @@ def legacy_state(prior, history, turn, reference):
         query = row["content"]
         previous = history[index - 1]["content"] if index and history[index - 1]["role"] != "user" else ""
         focus = next((key for key, label in LABELS.items() if label in previous), None)
-        for field in ("departure_city", "destination"):
+        for field in CITY_FIELDS:
             value = prior.get(field)
-            if isinstance(value, str) and len(value) <= 160 and _city_evidence(query, value):
+            if (isinstance(value, str) and len(value) <= 160 and _city_evidence(query, value)
+                    and (field in _city_roles(query, value)
+                         or (city_question_field(previous) == field and _city_short_text(query) == value))):
                 facts[field] = value
         if days := _numeric_answer(query, focus, "days", r"天|日游"):
             facts["days"] = days
@@ -372,7 +431,7 @@ def _resolve_pending(facts, pending, proposal):
             pending.pop(field)
 
 
-def apply_proposal(state, proposal, query, turn, reference):
+def apply_proposal(state, proposal, query, turn, reference, *, city_answer=None):
     facts, pending, focus = dict(state["facts"]), dict(state["pending"]), state["focus"]
     start = state["segment_start_turn"]
     restart = proposal.intent == "restart"
@@ -389,24 +448,27 @@ def apply_proposal(state, proposal, query, turn, reference):
         pending, focus, start = {}, None, turn
     if proposal.intent == "uncertain":
         return {**state, "pending": {**pending, "intent": {"reason": "adjust_or_restart"}}, "focus": None}
-    if proposal.intent in ("confirm", "dismiss"):
+    if proposal.intent in ("confirm", "dismiss") and "city_role" not in pending:
         _resolve_pending(facts, pending, proposal)
         if re.search(r"(?:继续|调整|改改|还是)(?:当前|现在的|这)(?:一)?趟", query):
             pending.pop("intent", None)
-    if proposal.intent == "chat":
+    if proposal.intent == "chat" and not proposal.ambiguous_city:
         return state
     patch = proposal.changes
-    if pending.get("intent") and proposal.intent == "update" and (
+    cities, ambiguous = _city_updates(query, proposal, city_answer)
+    if pending.get("intent") and proposal.intent == "update" and not ambiguous and (
         patch.model_fields_set or proposal.clear or re.search(r"这趟|当前|继续|调整|修改", query)
     ):
         pending.pop("intent")
     if re.search(r"取消|去掉|撤回|清[空除]|忘掉|删掉|不要|不用|未定|不确定", query):
         for field in proposal.clear:
             _clear_fact(facts, pending, field)
-    for field in ("departure_city", "destination"):
-        value = getattr(patch, field)
-        if _city_evidence(query, value):
-            facts[field] = value
+    facts.update(cities)
+    pending_city = pending.get("city_role", {}).get("city")
+    if ambiguous:
+        pending["city_role"] = {"reason": "city_role_ambiguous", "city": next(iter(ambiguous)) if len(ambiguous) == 1 else None}
+    elif len(cities) == 2 or any(city.removesuffix("市") == pending_city for city in cities.values()):
+        pending.pop("city_role", None)
     duration = _numeric_answer(query, focus, "days", r"天(?!后)|日游")
     if duration is None and patch.days and re.search(r"天数|[0-9一二三四五六七八九十两]+\s*日(?!出发|到|至)", query):
         if patch.days in {integer(token) for token in re.findall(INTEGER, query)}:

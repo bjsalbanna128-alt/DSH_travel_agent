@@ -12,10 +12,10 @@ from sqlalchemy import func, select, text
 from app.api import sse, ws
 from app.core.exceptions import LLMCallError
 from app.db import database
-from app.db.ai_dialog_models import DialogContext, DialogDraft, DialogSession, DialogTurn, DialogVersion
+from app.db.ai_dialog_models import DialogContext, DialogDraft, DialogPlanningStart, DialogSession, DialogTurn, DialogVersion
 from app.graph.nodes.parse_request import parse_request_node
-from app.services import ai_dialog, chroma_store, user_profile_store
-from app.services.dialog_facts import CORE, apply_proposal, empty_state, missing_fields, parse_travel_date
+from app.services import ai_dialog, chroma_store, trip_store, user_profile_store
+from app.services.dialog_facts import CORE, apply_proposal, empty_state, legacy_state, missing_fields, parse_travel_date
 from app.schemas.ai_dialog import DialogProposal
 from test_recommendations import api, auth, engine, ok  # noqa: F401
 
@@ -132,6 +132,117 @@ def test_combined_city_and_days_question_still_accepts_number_only(api, model, m
     ok(post(api, "city-short", "想去北京"))
     result = ok(post(api, "city-short", "3", 2))
     assert result["travel_request"] == {"destination": "北京", "days": 3}
+
+
+@pytest.mark.parametrize("city_proposal", [
+    {"changes": {"departure_city": "上海", "preferences": ["逛街"]}},
+    {"changes": {"preferences": ["逛街"]}, "ambiguous_city": "上海"},
+    {"changes": {"destination": "上海市", "preferences": ["逛街"]}},
+])
+def test_ambiguous_city_requests_rephrasing_and_keeps_clear_facts(api, model, city_proposal):
+    query = "闺蜜上海 4 天逛街"
+    model.proposals[query] = {"intent": "update", **city_proposal}
+    model.proposals["从丽水出发，去上海玩"] = {
+        "intent": "update", "changes": {"departure_city": "丽水", "destination": "上海"},
+    }
+    first = ok(post(api, "city-role", query))
+    assert first["action"] == "ask" and first["planning_summary"] is None
+    assert first["travel_request"] == {"days": 4, "preferences": ["逛街"]}
+    assert first["pending"] == [{"field": "city_role", "reason": "city_role_ambiguous", "city": "上海"}]
+    assert all(word in first["message"] for word in ("上海", "出发地", "目的地", "重新说"))
+    assert ok(post(api, "city-role", query)) == first
+    continued = ok(post(api, "city-role", "从丽水出发，去上海玩", 2))
+    assert continued["pending"] == []
+    assert continued["travel_request"] == {
+        "departure_city": "丽水", "destination": "上海", "days": 4, "preferences": ["逛街"],
+    }
+
+
+def test_ambiguous_city_preserves_ready_trip_until_role_is_explicit(api, model):
+    original = ready(api, model, "city-role")
+    query = "和朋友上海 4 天逛街"
+    model.proposals[query] = {"intent": "update", "changes": {"departure_city": "上海"}}
+    model.proposals["确认"] = {"intent": "confirm"}
+    model.proposals["上海"] = {"intent": "update", "changes": {"destination": "上海"}}
+    with api.websocket_connect("/ws/chat/city-role") as socket:
+        socket.send_json({"type": "auth", "token": auth("guest")["Authorization"].split()[1]})
+        assert socket.receive_json()["type"] == "authenticated"
+        socket.send_json({"type": "chat", "query": query, "turn": 4})
+        first = socket.receive_json()
+    assert first["action"] == "ask"
+    assert first["travel_request"] == {**original["travel_request"], "days": 4}
+    for turn, short in enumerate(("确认", "上海"), start=5):
+        still_pending = ok(post(api, "city-role", short, turn))
+        assert still_pending["travel_request"] == first["travel_request"]
+        assert still_pending["pending"] == first["pending"] and still_pending["action"] == "ask"
+    continued = ok(post(api, "city-role", "是目的地", 7))
+    assert continued["action"] == "ready" and continued["pending"] == []
+    assert continued["travel_request"] == {**first["travel_request"], "destination": "上海"}
+
+
+def test_explicit_city_roles_and_trial_city_clarification(api, model):
+    query = "上海出发，在上海逛街 4 天"
+    ambiguous = "周末上海逛街"
+    model.proposals.update({
+        ambiguous: {"intent": "update", "ambiguous_city": "上海"},
+        query: {"intent": "update", "changes": {"departure_city": "上海", "destination": "上海"}},
+        "和闺蜜去上海逛街 4 天": {"intent": "update", "changes": {"departure_city": "上海"}},
+    })
+    trial = ok(api.post(f"{DIALOG}/trial", json={"expected_revision": 1, "query": ambiguous}))
+    assert trial["collected"] == {} and trial["pending"][0]["field"] == "city_role"
+    corrected = ok(api.post(f"{DIALOG}/trial", json={
+        "expected_revision": 1, "query": query, "continuation": trial["continuation"],
+    }))
+    assert corrected["collected"] == {"departure_city": "上海", "destination": "上海", "days": 4}
+    assert corrected["pending"] == []
+    shortcut = ok(post(api, "shortcut", "和闺蜜去上海逛街 4 天"))
+    assert shortcut["travel_request"] == {"destination": "上海", "days": 4}
+    assert shortcut["pending"] == []
+
+
+def test_legacy_history_only_imports_city_with_role_evidence():
+    prior = {"destination": "上海", "departure_city": "丽水"}
+    history = [
+        {"role": "user", "content": "闺蜜上海 4 天逛街"},
+        {"role": "agent", "content": "你从哪个城市出发呢？"},
+        {"role": "user", "content": "丽水"},
+    ]
+    assert legacy_state(prior, history, 3, TODAY)["facts"] == {"days": 4, "departure_city": "丽水"}
+
+
+@pytest.mark.parametrize(("suffix", "details", "kept_details"), [
+    ("", {"party": {"adults": None, "children": None, "elderly": None}}, {}),
+    ("，想轻松游", {"party": {"adults": 2, "children": 0, "elderly": None}, "preferences": ["轻松游"]},
+     {"preferences": ["轻松游"]}),
+    ("", {"party": {"adults": None, "elderly": None}, "special_requirements": "带爸妈"}, {}),
+    ("，喜欢散步，希望少走台阶", {"preferences": ["散步", None], "special_requirements": ["少走台阶"]},
+     {"special_requirements": ["少走台阶"]}),
+])
+def test_malformed_optional_details_do_not_discard_confirmed_facts(api, model, suffix, details, kept_details):
+    query = "带爸妈去三亚 5 天" + suffix
+    model.proposals[query] = {
+        "intent": "update", "changes": {"destination": "三亚", "days": 5, **details},
+    }
+    first = ok(post(api, "optional-details", query))
+    expected = {"destination": "三亚", "days": 5, **kept_details}
+    assert first["travel_request"] == expected
+    assert first["action"] == "ask" and "traveler_count" in first["missing_fields"]
+    assert ok(post(api, "optional-details", query)) == first
+
+    continued = ok(post(api, "optional-details", "一共3个人", 2))
+    assert continued["travel_request"] == {**expected, "traveler_count": 3}
+    assert "traveler_count" not in continued["missing_fields"]
+
+
+def test_invalid_core_value_still_allows_retrying_the_same_turn(api, model):
+    query = "去三亚五天，2个大人和1个孩子"
+    changes = {"destination": "三亚", "party": {"adults": 2, "children": 1, "elderly": 0}}
+    model.proposals[query] = {"intent": "update", "changes": {**changes, "days": "5"}}
+    assert post(api, "optional-details", query).status_code == 503
+
+    model.proposals[query] = {"intent": "update", "changes": {**changes, "days": 5}}
+    result = ok(post(api, "optional-details", query))
+    assert result["travel_request"] == {**changes, "days": 5, "traveler_count": 3}
 
 
 @pytest.mark.parametrize("field", CORE)
@@ -382,6 +493,71 @@ def test_trial_and_publish_pinned_version_with_legacy_history(api, model):
             assert await db.scalar(select(func.count()).select_from(DialogSession)) == 2
             assert await db.scalar(select(func.count()).select_from(DialogContext)) == 2
     asyncio.run(verify())
+
+
+@pytest.mark.parametrize("outcome", ["saved", "failed", "old_confirmed"])
+def test_sse_dialog_draft_replacement_requires_current_consent(api, model, monkeypatch, outcome):
+    original = ready(api, model)
+
+    def itinerary(title):
+        return {"title": title, "destination": "成都", "duration_days": 3,
+                "total_budget_estimate_cny": 2100, "day_plans": []}
+
+    async def seed():
+        async with database.async_session.begin() as db:
+            draft = await trip_store.save_trip(db, "old-plan", itinerary("原草稿"), "guest", status="draft")
+            return draft.id, draft.version
+
+    old_id, old_version = asyncio.run(seed())
+    observed = []
+
+    async def graph(state, config):
+        observed.append(state)
+        if outcome == "failed":
+            return
+        if outcome == "old_confirmed":
+            async with database.async_session.begin() as db:
+                await trip_store.apply_draft_decision(db, old_id, "guest", old_version)
+        yield {"__interrupt__": (SimpleNamespace(value={}),)}
+
+    async def snapshot(config):
+        return SimpleNamespace(values={"itinerary": itinerary("新草稿"), "travel_request": {"destination": "成都"}})
+
+    async def profile(_):
+        return ""
+
+    monkeypatch.setattr(sse, "async_session", database.async_session)
+    monkeypatch.setattr(sse, "travel_graph", SimpleNamespace(astream=graph, aget_state=snapshot))
+    monkeypatch.setattr(user_profile_store, "get_profile_context", profile)
+    monkeypatch.setattr(chroma_store, "get_chroma_store", lambda: SimpleNamespace(search_similar_trips=lambda **kwargs: []))
+
+    payload = {"thread_id": "new-plan", "dialog_ref": {"thread_id": "dialog", "turn": original["turn"]}}
+    account = auth("guest")
+    blocked = api.post(STREAM, headers=account, json=payload)
+    assert blocked.status_code == 409 and observed == []
+    detail = blocked.json()["detail"]
+    assert detail["code"] == "draft_exists"
+    assert (detail["draft"]["id"], detail["draft"]["version"]) == (old_id, old_version)
+
+    result = api.post(STREAM, headers=account, json={
+        **payload, "replace_draft_id": old_id, "replace_draft_version": old_version,
+    })
+    assert result.status_code == 200 and len(observed) == 1
+    assert observed[0]["messages"][0].content == original["planning_summary"]
+    assert f"event: {'approval_required' if outcome == 'saved' else 'error'}" in result.text
+
+    async def inspect_result():
+        async with database.async_session() as db:
+            old = await trip_store.get_trip(db, old_id, user_id="guest")
+            new = await trip_store.get_trip_by_thread(db, "new-plan", user_id="guest")
+            assert await db.scalar(select(func.count()).select_from(DialogPlanningStart)) == 1
+            assert old["status"] == {"saved": "archived", "failed": "draft", "old_confirmed": "completed"}[outcome]
+            if outcome == "saved":
+                assert new["status"] == "draft" and new["title"] == "新草稿"
+            else:
+                assert new is None
+
+    asyncio.run(inspect_result())
 
 
 def test_sse_handoff_is_authoritative_and_mcp_direct_remains_compatible(api, model, monkeypatch):

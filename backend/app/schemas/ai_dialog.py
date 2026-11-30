@@ -92,6 +92,7 @@ class DialogProposal(BaseModel):
     clear: list[FactField] = Field(default_factory=list, max_length=10)
     inherit: list[FactField] = Field(default_factory=list, max_length=10)
     focus: CoreField | None = None
+    ambiguous_city: StyleText | None = None
 
     @model_validator(mode="after")
     def explicit_inheritance(self):

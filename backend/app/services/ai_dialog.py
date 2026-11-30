@@ -35,7 +35,7 @@ PERSONA = """你叫小游，是游客的旅行助手。用简洁自然的中文�
 
 EXTRACT = PERSONA + """
 现在提取当轮意图，只返回严格 JSON：
-{"intent":"update|chat|restart|uncertain|confirm|dismiss","changes":{},"clear":[],"inherit":[],"focus":null}
+{"intent":"update|chat|restart|uncertain|confirm|dismiss","changes":{},"clear":[],"inherit":[],"focus":null,"ambiguous_city":null}
 闲聊、情绪及不含明确变更的咨询为 chat；含明确变更时用 update，可同时回应情绪。
 「全部重新规划」「重新规划」为 restart。「换个玩法」若看不出调整还是重开，用 uncertain。
 confirm/dismiss 用于回答上轮待确认事项；不要替游客在多个候选中作决定。
@@ -43,8 +43,12 @@ changes 允许 departure_city、destination、date_text（原话的日期或起�
 以及 days、traveler_count、party（{adults,children,elderly}）、budget_text（原话含总额/人均/不限）、
 pace（relaxed/moderate/intensive）、preferences、special_requirements。
 禁止从家人、朋友等描述推断人数。只写最新一句明确提及的新值，城市保留原话。
+人数未知时省略 traveler_count；能确认完整构成时才填写 party，各项均用非负整数，不用 null 填构成项。
+preferences 和 special_requirements 必须是字符串数组，未提及就省略。
 如果最新一句只有城市名，按 previous_question_field 识别。上一问是出发地时，单答「丽水」只填 departure_city。
 上一问是目的地时，单答城市名只填 destination。游客明确说要改哪一端时按本句处理。
+只有原话或上一问能明确城市角色时，才填写对应的城市字段。像「闺蜜上海 4 天逛街」这样只提地名、角色不清时，用 update 并把原话里的「上海」写入 ambiguous_city，不填入出发地或目的地，仍提取明确的天数和偏好。
+有多个备选城市且游客尚未作选择时，不替游客挑选。待确认项 city_role 是在问城市用途，等游客说明哪儿出发、去哪儿玩。
 clear 和 inherit 只能列 departure_city、destination、travel_time、days、traveler_count、
 budget_total、pace、preferences、special_requirements、flight_arrival。
 inherit 只有重开且游客明确说出要保留的字段才填。focus 只用于游客确认或放弃某个待决的核心字段，平时为 null。
@@ -132,6 +136,23 @@ async def _model_json(provider, prompt, payload):
     return result
 
 
+def _validate_proposal(raw):
+    try:
+        return DialogProposal.model_validate(raw)
+    except ValidationError as exc:
+        invalid_fields = {
+            error["loc"][:2]
+            for error in exc.errors(include_url=False, include_context=False, include_input=False)
+        }
+        optional_details = {("changes", field) for field in ("party", "preferences", "special_requirements")}
+        if not invalid_fields or not invalid_fields <= optional_details:
+            raise
+        # Omitting the entire breakdown keeps an unknown count from becoming zero.
+        changes = {field: value for field, value in raw["changes"].items()
+                   if ("changes", field) not in invalid_fields}
+        return DialogProposal.model_validate({**raw, "changes": changes})
+
+
 def _summary_if_ready(state):
     if state["pending"] or facts.missing_fields(state["facts"]):
         return None
@@ -176,13 +197,16 @@ async def reply(query, config, state, turn, reference):
                 "confirmed": state["facts"], "pending": _public_pending(state), "recent": state["recent"],
                 "previous_question_field": previous_focus,
             }
-            proposal = DialogProposal.model_validate(await _model_json(provider, EXTRACT, inputs))
-            city_answer = facts.contextual_city_answer(query, proposal, previous_focus)
+            proposal = _validate_proposal(await _model_json(provider, EXTRACT, inputs))
+            city_answer = (
+                facts.pending_city_answer(state, query)
+                or facts.contextual_city_answer(query, proposal, previous_focus)
+            )
             if re.fullmatch(r"\s*(?:(?:全部|全都|从头)\s*)?重新规划[。！!]?\s*", query):
                 proposal = DialogProposal(intent="restart")
             elif city_answer:
                 proposal = DialogProposal.model_validate({"intent": "update", "changes": city_answer})
-            state = facts.apply_proposal(state, proposal, query, turn, reference)
+            state = facts.apply_proposal(state, proposal, query, turn, reference, city_answer=city_answer)
             date_changed = (state["facts"].get("travel_time") != previous["facts"].get("travel_time")
                             or state["pending"].get("travel_time") != previous["pending"].get("travel_time"))
             missing = facts.missing_fields(state["facts"])
@@ -191,26 +215,38 @@ async def reply(query, config, state, turn, reference):
                 *state["pending"].get("travel_time", {}).get("options", []),
                 *([state["pending"]["travel_time"]["date"]] if state["pending"].get("travel_time", {}).get("date") else []),
             ]
-            response = await _model_json(provider, RESPOND, {
-                "latest": query, "today": inputs["today"], "recent": state["recent"],
-                "confirmed": state["facts"], "pending": _public_pending(state), "missing": missing,
-                "labels": facts.LABELS, "ready": summary is not None, "intent": proposal.intent,
-                "city_answer": city_answer,
-                "dates_to_repeat": [facts.display_date(day) for day in current_dates] if date_changed else [],
-                "style": config.model_dump(exclude={"schema_version"}),
-            })
+            dates_to_repeat = [facts.display_date(day) for day in current_dates] if date_changed else []
+            if city_role := state["pending"].get("city_role"):
+                city = city_role["city"]
+                question = f"你提到的「{city}」是出发地，还是想去游玩的目的地？" if city else ""
+                if dates_to_repeat:
+                    date_label = "出发日期还需确认，目前的候选是" if state["pending"].get("travel_time") else "出发日期记为"
+                    question = date_label + "或".join(dates_to_repeat) + "。" + question
+                response = {
+                    "message": question + "请重新说一下从哪儿出发、到哪儿玩，例如「从……出发，去……玩」。",
+                    "focus": None,
+                }
+            else:
+                response = await _model_json(provider, RESPOND, {
+                    "latest": query, "today": inputs["today"], "recent": state["recent"],
+                    "confirmed": state["facts"], "pending": _public_pending(state), "missing": missing,
+                    "labels": facts.LABELS, "ready": summary is not None, "intent": proposal.intent,
+                    "city_answer": city_answer,
+                    "dates_to_repeat": dates_to_repeat,
+                    "style": config.model_dump(exclude={"schema_version"}),
+                })
             message = _verify_reply(response.get("message"), state, reference, date_changed=date_changed)
             reported_focus = response.get("focus")
             if reported_focus not in (None, *facts.CORE):
                 raise ValueError("Invalid reply focus")
-            focus = facts.reply_focus(message, reported_focus)
+            focus = None if city_role else facts.reply_focus(message, reported_focus)
             if focus and focus not in missing and focus not in state["pending"]:
                 raise ValueError("Reply asks for a confirmed field")
     except (AgentError, ValueError, TimeoutError) as exc:
         logger.info("Dialog turn failed (%s)", type(exc).__name__)
         raise DialogError(503, "小游暂时未能完成这条回复，请重试") from exc
 
-    if focus is None and proposal.intent == "chat":
+    if focus is None and proposal.intent == "chat" and "city_role" not in state["pending"]:
         focus = previous["focus"]
     state = {**state, "focus": focus, "recent": [*state["recent"],
              {"role": "user", "content": query[:1000]}, {"role": "assistant", "content": message[:1200]}][-CONTEXT_LIMIT:]}

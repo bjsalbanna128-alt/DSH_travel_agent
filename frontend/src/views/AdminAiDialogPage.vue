@@ -22,7 +22,7 @@ interface Trial extends ClarifyResponse {
   continuation: string
 }
 const coreRules = Object.entries(dialogFieldLabels).filter(([key]) => key !== 'intent')
-const fieldLabel = (field: string) => dialogFieldLabels[field] ?? field
+const fieldLabel = (field: string) => field === 'city_role' ? '城市是出发地还是目的地' : (dialogFieldLabels[field] ?? field)
 const displayFact = (field: string, value: unknown) => field === 'budget_kind' ? (value === 'unlimited' ? '不限' : '已报价')
   : Array.isArray(value) ? value.join('、') : typeof value === 'object' ? JSON.stringify(value) : String(value)
 const snapshot = ref<Snapshot>()

@@ -57,25 +57,31 @@ async def find_active_draft(db: AsyncSession, user_id: str) -> dict | None:
     return _trip_to_dict(trip) if trip else None
 
 
+def _matches_replacement(active: dict | None, draft_id: str | None, version: int | None) -> bool:
+    return (active is not None and active["id"] == draft_id
+            and type(version) is int and active["version"] == version)
+
+
 async def draft_precondition(
     db: AsyncSession, user_id: str,
     replace_draft_id: str | None, replace_draft_version: int | None,
 ) -> dict | None:
-    """开始生成前的检查：无草稿放行；有草稿要求显式同意且版本未变。"""
+    """在开始前检查活动草稿与替换同意是否一致。"""
     active = await find_active_draft(db, user_id)
-    if active is None:
-        return None
-    if replace_draft_id is None:
+    if replace_draft_id is None and replace_draft_version is None:
+        if active is None:
+            return None
         return {
             "code": "draft_exists",
             "message": "已有待确认草稿《" + (active["title"] or "未命名") + "》，新草稿生成成功后将归档。",
             "draft": draft_summary(active),
         }
-    if active["id"] != replace_draft_id or active["version"] != replace_draft_version:
+    if not _matches_replacement(active, replace_draft_id, replace_draft_version):
         return {
             "code": "draft_changed",
-            "message": "待确认草稿已经变化，请重新查看后再开始。",
-            "draft": draft_summary(active),
+            "message": ("待确认草稿已经变化，请重新查看后再开始。" if active is not None
+                        else "原草稿已不在待确认状态，请重新点击开始规划。"),
+            "draft": draft_summary(active) if active is not None else None,
         }
     return None
 
@@ -112,10 +118,11 @@ async def save_trip(
 
     if status == DRAFT:
         active = await find_active_draft(db, user_id)
-        if active is not None:
-            if replace_draft_id is None:
+        if replace_draft_id is None and replace_draft_version is None:
+            if active is not None:
                 raise TripDraftExists(active)
-            if active["id"] != replace_draft_id or active["version"] != replace_draft_version:
+        else:
+            if not _matches_replacement(active, replace_draft_id, replace_draft_version):
                 raise TripDraftConflict(active)
             archived = await db.execute(
                 update(Trip)
