@@ -5,12 +5,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import HTTPException
 
 from app.db.models import User, UserRole
+from app.db.order_models import Order
 from app.db.support_models import Ticket, TicketHandling, new_id, utc_now
 from app.schemas.admin_resources import ResourcePage
 from app.schemas.support import (
     AccountLabel, AdminTicketDetail, AdminTicketHandling, AdminTicketPage, AdminTicketSummary,
     SubmitTicket, TicketCategory, TicketDetail, TicketHandlingView, TicketPriority, TicketStatus, TicketSummary,
 )
+from app.services import support_center
 from app.services.notifications import enqueue
 
 
@@ -34,9 +36,11 @@ async def _history(db: AsyncSession, ticket_id: str) -> list[TicketHandling]:
 
 async def tourist_detail(db: AsyncSession, ticket_id: str, submitter_id: str) -> TicketDetail:
     ticket = await _ticket_row(db, ticket_id, submitter_id=submitter_id)
+    order_no = await db.scalar(select(Order.order_no).where(Order.id == ticket.order_id)) if ticket.order_id else None
     return TicketDetail(
         **TicketSummary.model_validate(ticket).model_dump(),
-        content=ticket.content, handlings=[TicketHandlingView.model_validate(row) for row in await _history(db, ticket.id)],
+        content=ticket.content, order_id=ticket.order_id, order_no=order_no,
+        handlings=[TicketHandlingView.model_validate(row) for row in await _history(db, ticket.id)],
     )
 
 
@@ -48,22 +52,37 @@ async def _page(db: AsyncSession, filters: list, offset: int, limit: int) -> tup
     return list(tickets), total
 
 
-async def tourist_list(db: AsyncSession, submitter_id: str, offset: int, limit: int) -> ResourcePage[TicketSummary]:
-    tickets, total = await _page(db, [Ticket.submitter_id == submitter_id], offset, limit)
+async def tourist_list(
+    db: AsyncSession, submitter_id: str, offset: int, limit: int, status_group: str | None = None,
+) -> ResourcePage[TicketSummary]:
+    filters: list = [Ticket.submitter_id == submitter_id]
+    if status_group == "pending":
+        filters.append(Ticket.status.in_(("new", "processing")))
+    elif status_group == "closed":
+        filters.append(Ticket.status == "closed")
+    tickets, total = await _page(db, filters, offset, limit)
     return ResourcePage[TicketSummary](items=[TicketSummary.model_validate(row) for row in tickets], total=total)
 
 
 async def create_ticket(db: AsyncSession, submitter_id: str, form: SubmitTicket, *, order_id: str | None = None) -> TicketDetail:
+    order_id = order_id if order_id is not None else form.order_id
+    if order_id:
+        # 只能关联自己的、已支付的订单；不满足按 404 处理，不暴露他人订单。
+        await support_center.owned_paid_order(db, submitter_id, order_id)
     ticket_id = new_id()
     now = utc_now()
     ticket = Ticket(
         id=ticket_id, number="T-" + ticket_id.replace("-", "").upper(), submitter_id=submitter_id,
-        created_at=now, updated_at=now, order_id=order_id, **form.model_dump(),
+        created_at=now, updated_at=now, order_id=order_id, **form.model_dump(exclude={"order_id"}),
     )
     db.add(ticket)
     await db.flush()
     await enqueue(db, "ticket.created", ticket.id, {"subject": ticket.subject, "number": ticket.number}, occurred_at=now)
-    return TicketDetail(**TicketSummary.model_validate(ticket).model_dump(), content=ticket.content, handlings=[])
+    order_no = await db.scalar(select(Order.order_no).where(Order.id == order_id)) if order_id else None
+    return TicketDetail(
+        **TicketSummary.model_validate(ticket).model_dump(),
+        content=ticket.content, order_id=order_id, order_no=order_no, handlings=[],
+    )
 
 
 async def _names(db: AsyncSession, tickets: list[Ticket]) -> dict[str, str]:

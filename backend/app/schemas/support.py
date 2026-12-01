@@ -12,6 +12,9 @@ MessageTarget = Literal["trip_confirmation", "admin_ticket", "tourist_ticket"]
 TicketCategory = Literal["inquiry", "complaint", "suggestion"]
 TicketStatus = Literal["new", "processing", "closed"]
 TicketPriority = Literal["low", "normal", "high"]
+# 游客端只区分「待办理」（未结单）与「已办结」，新单和已接单都算待办理。
+TicketStatusGroup = Literal["pending", "closed"]
+AssistantRole = Literal["user", "assistant"]
 
 
 def _utc_timestamp(value: datetime) -> datetime:
@@ -87,6 +90,8 @@ class SubmitTicket(ResourceBody):
     category: TicketCategory
     subject: str = Field(min_length=1, max_length=100)
     content: str = Field(min_length=1, max_length=4000)
+    # 可选：把工单关联到自己的某一笔已支付订单。
+    order_id: Annotated[str | None, Field(max_length=36)] = None
 
 
 class CloseTicket(ExpectedRevision):
@@ -103,6 +108,7 @@ class TicketSummary(BaseModel, from_attributes=True):
     category: TicketCategory
     subject: str
     status: TicketStatus
+    status_label: str
     created_at: UtcTimestamp
     updated_at: UtcTimestamp
 
@@ -115,6 +121,8 @@ class TicketHandlingView(BaseModel, from_attributes=True):
 
 class TicketDetail(TicketSummary):
     content: str
+    order_id: str | None = None
+    order_no: str | None = None
     handlings: list[TicketHandlingView]
 
 
@@ -145,3 +153,36 @@ class AdminTicketDetail(AdminTicketSummary):
 
 class AdminTicketPage(ResourcePage[AdminTicketSummary]):
     assignees: list[AccountLabel]
+
+class SupportOrder(BaseModel):
+    """客服中心里可关联的订单摘要（只给已支付订单）。"""
+
+    id: str
+    order_no: str
+    status: str
+    status_label: str
+    fund_status: str
+    total_yuan: float
+    created_at: UtcTimestamp
+
+
+class SupportOrderList(BaseModel):
+    items: list[SupportOrder]
+
+
+class AssistantTurn(BaseModel):
+    role: AssistantRole
+    content: Annotated[str, Field(min_length=1, max_length=2000)]
+
+
+class AssistantRequest(BaseModel):
+    message: Annotated[str, Field(min_length=1, max_length=2000)]
+    history: Annotated[list[AssistantTurn], Field(max_length=10)] = Field(default_factory=list)
+    order_id: Annotated[str | None, Field(max_length=36)] = None
+
+
+class AssistantReply(BaseModel):
+    reply: str
+    degraded: bool = False
+    order: SupportOrder | None = None
+    suggestions: list[str] = Field(default_factory=list)

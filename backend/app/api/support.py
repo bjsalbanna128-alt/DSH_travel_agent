@@ -8,11 +8,12 @@ from app.api.deps import CurrentAccount, CurrentOperator, DbSession, WriteDbSess
 from app.db.models import UserRole
 from app.schemas.admin_resources import ResourcePage
 from app.schemas.support import (
-    AdminTicketDetail, AdminTicketPage, ChangeMessageSetting, ChangePriority, CloseTicket, ExpectedRevision,
-    InboxMessage, InboxMessageDetail, MessageCode, MessageSettingView, ReadMessage, SubmitTicket, TicketCategory,
-    TicketDetail, TicketPriority, TicketStatus, TicketSummary, UnreadCount,
+    AdminTicketDetail, AdminTicketPage, AssistantReply, AssistantRequest, ChangeMessageSetting, ChangePriority,
+    CloseTicket, ExpectedRevision, InboxMessage, InboxMessageDetail, MessageCode, MessageSettingView, ReadMessage,
+    SubmitTicket, SupportOrderList, TicketCategory, TicketDetail, TicketPriority, TicketStatus, TicketStatusGroup,
+    TicketSummary, UnreadCount,
 )
-from app.services import notifications, tickets
+from app.services import notifications, support_center, tickets
 
 
 async def require_tourist(account: CurrentAccount):
@@ -78,8 +79,26 @@ async def update_message_setting(code: MessageCode, body: ChangeMessageSetting, 
 
 
 @tourist_router.get("/tickets", response_model=ResourcePage[TicketSummary])
-async def my_tickets(account: CurrentAccount, db: DbSession, page: Page):
-    return await tickets.tourist_list(db, account.id, page.offset, page.limit)
+async def my_tickets(
+    account: CurrentAccount, db: DbSession, page: Page,
+    status_group: TicketStatusGroup | None = None,
+):
+    return await tickets.tourist_list(db, account.id, page.offset, page.limit, status_group)
+
+
+@tourist_router.get("/support/orders", response_model=SupportOrderList)
+async def support_orders(
+    account: CurrentAccount, db: DbSession,
+    limit: Annotated[int, Query(ge=1, le=20)] = 10,
+):
+    """客服中心「关联订单」：只返回当前账号已支付的订单。"""
+    return SupportOrderList(items=await support_center.paid_orders(db, account.id, limit))
+
+
+@tourist_router.post("/support/assistant", response_model=AssistantReply)
+async def support_assistant(body: AssistantRequest, account: CurrentAccount, db: DbSession):
+    """在线咨询：不落库，历史由客户端回传；模型不可用时返回兜底话术。"""
+    return await support_center.answer(db, account.id, body)
 
 
 @tourist_router.post("/tickets", response_model=TicketDetail, status_code=201)

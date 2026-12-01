@@ -57,6 +57,11 @@ class Ticket(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
+    @property
+    def status_label(self) -> str:
+        """游客端展示用的中文状态：新单与处理中都算待办理。"""
+        return {"new": "待办理", "processing": "处理中", "closed": "已办结"}.get(self.status, self.status)
+
 
 class TicketHandling(Base):
     __tablename__ = "ticket_handlings"
